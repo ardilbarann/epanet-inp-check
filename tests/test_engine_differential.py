@@ -9,13 +9,21 @@ from __future__ import annotations
 import ctypes
 import os
 import tempfile
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+wntr = pytest.importorskip("wntr")
 wntr_toolkit = pytest.importorskip("wntr.epanet.toolkit")
 
-from epanet_inp_check import FlowUnits, check_bytes, check_text, parse_inp  # noqa: E402
+from epanet_inp_check import (  # noqa: E402
+    FlowUnits,
+    check_bytes,
+    check_file,
+    check_text,
+    parse_inp,
+)
 from epanet_inp_check.epanet_tokens import TOKEN_REGISTRY  # noqa: E402
 from epanet_inp_check.units import PressureOption, engine_pressure_unit  # noqa: E402
 from tests.conftest import build_minimal_inp  # noqa: E402
@@ -57,6 +65,13 @@ def _run_epanet_22(raw_bytes: bytes, *, solve: bool = False) -> dict[str, Any]:
                     if _EN_LIB.EN_getoption(ph, opt_code, ctypes.byref(val)) == 0:
                         opts[opt_code] = val.value
                 result["options"] = opts
+
+                times: dict[int, int] = {}
+                for t_code in range(8):
+                    t_val = ctypes.c_long()
+                    if _EN_LIB.EN_gettimeparam(ph, t_code, ctypes.byref(t_val)) == 0:
+                        times[t_code] = t_val.value
+                result["times"] = times
 
                 dm = ctypes.c_int()
                 pmin = ctypes.c_double()
@@ -164,12 +179,10 @@ def test_quoted_section_header_shifts_engine_section_and_is_flagged(section: str
             "[END]",
             '[VERTICES]\n P1\t5\t0\n "[OPTIONS]"\n Units LPS\n[END]',
         )
-    # Prove EPANET 2.2 actually honours the quoted header and switches to LPS!
     eng = _run_epanet_22(inp.encode("ascii"))
     assert eng["rc"] == 0
     assert eng["flow_units"] == "LPS"
 
-    # Prove our checker catches it as an error with exact line number.
     rep = check_text(inp)
     q = [f for f in rep.findings if f.code == "E_QUOTED_SECTION_HEADER"]
     assert len(q) == 1
@@ -219,12 +232,10 @@ def test_plain_22_two_token_options_are_silent_noops_in_real_engine(
     eng_two = _run_epanet_22(two_inp.encode("ascii"))
     eng_three = _run_epanet_22(three_inp.encode("ascii"))
 
-    # EPANET 2.2 accepts the 2-token line silently (rc=0) with ZERO state change!
     assert eng_two["rc"] == 0
     assert eng_two["options"] == eng_base["options"]
     assert eng_two["demand_model"] == eng_base["demand_model"]
 
-    # Meanwhile the 3-token form IS accepted (and for non-file options changes state).
     assert eng_three["rc"] == 0
     if not three_token_line.startswith("Hydraulics"):
         assert (
@@ -232,7 +243,6 @@ def test_plain_22_two_token_options_are_silent_noops_in_real_engine(
             or eng_three["demand_model"] != eng_base["demand_model"]
         )
 
-    # Checker flags the 2-token form with W_INP_LINE_NOT_APPLIED and NOT the 3-token form.
     rep_two = check_text(two_inp)
     assert any(f.code == "W_INP_LINE_NOT_APPLIED" for f in rep_two.findings)
     rep_three = check_text(three_inp)
@@ -263,7 +273,6 @@ def test_unbalanced_and_quality_trace_match_real_engine(line: str, expected_rc: 
 
 
 def test_pressure_option_semantics_matches_engine() -> None:
-    # SI + PRESSURE KPA yields ~9.80185x the numeric value of SI + PRESSURE METERS / PSI.
     inp_m = build_minimal_inp(units="LPS", extra_options=" Pressure METERS")
     inp_psi = build_minimal_inp(units="LPS", extra_options=" Pressure PSI")
     inp_kpa = build_minimal_inp(units="LPS", extra_options=" Pressure KPA")
@@ -284,7 +293,10 @@ def test_pressure_option_semantics_matches_engine() -> None:
     [
         ("[LEAKAGE]", build_minimal_inp(extra_sections="[LEAKAGE]\n P1\t0.1\t1.0")),
         ("PCV", build_minimal_inp(valves=" V1\tR1\tJ1\t12\tPCV\t50\t0")),
-        ("DISABLED", build_minimal_inp(extra_sections="[CONTROLS]\n LINK P1 CLOSED AT TIME 1 DISABLED")),
+        (
+            "DISABLED",
+            build_minimal_inp(extra_sections="[CONTROLS]\n LINK P1 CLOSED AT TIME 1 DISABLED"),
+        ),
         ("EMITTER BACKFLOW YES", build_minimal_inp(extra_options=" Emitter Backflow YES")),
         ("PRESSURE BAR", build_minimal_inp(extra_options=" Pressure BAR")),
         ("PRESSURE FEET", build_minimal_inp(extra_options=" Pressure FEET")),
@@ -296,6 +308,137 @@ def test_epanet_23_features_rejected_by_real_22_engine(label: str, inp: str) -> 
 
     rep = check_text(inp, target="2.2")
     assert any(f.code == "E_COMPAT_23_FEATURE" for f in rep.findings)
+
+
+def test_section_header_spelling_matches_engine() -> None:
+    for bad in ("OPTION", "OPTIONSX", "FOOBAR", "JUNCTION"):
+        inp = build_minimal_inp(extra_sections=f"[{bad}]\n")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 200
+        assert any(f.code == "E_UNKNOWN_SECTION" for f in check_text(inp).findings)
+
+    # Trailing text after `]` is accepted by EPANET 2.2
+    inp_trailing = build_minimal_inp(units="LPS").replace("[OPTIONS]", "[OPTIONS] trailing")
+    eng = _run_epanet_22(inp_trailing.encode("ascii"))
+    assert eng["rc"] == 0 and eng["flow_units"] == "LPS"
+    assert check_text(inp_trailing).flow_units == "LPS"
+
+
+def test_report_keyword_matches_engine() -> None:
+    for ok in ("Pagesize 0", "Summ NO", "Status FULL"):
+        inp = build_minimal_inp(extra_sections=f"[REPORT]\n {ok}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 0
+        assert not any(f.code == "E_INP_LINE_REFUSED" for f in check_text(inp).findings)
+    for bad in ("Trials YES", "Wibble NO", "Status"):
+        inp = build_minimal_inp(extra_sections=f"[REPORT]\n {bad}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 200
+        assert any(f.code == "E_INP_LINE_REFUSED" for f in check_text(inp).findings)
+
+
+def test_option_keyword_shortest_accepted_prefix() -> None:
+    for ok in ("Unit LPS", "Headl D-W", "Trial 40", "Accu 0.001"):
+        inp = build_minimal_inp(extra_options=f" {ok}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 0
+    for bad in ("Uni LPS", "Head D-W", "Tria 40", "Acc 0.001", "Flow_Units LPS"):
+        inp = build_minimal_inp(extra_options=f" {bad}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 200
+        assert any(f.code == "E_INP_LINE_REFUSED" for f in check_text(inp).findings)
+
+
+def test_pump_keyword_selects_engine_property() -> None:
+    for ok in ("POWER 10", "POWERX 10", "SPEED 1.2 POWER 10"):
+        inp = build_minimal_inp(pumps=f" PU1\tR1\tJ1\t{ok}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 0
+    for bad in ("POW 10", "XYZ 10"):
+        inp = build_minimal_inp(pumps=f" PU1\tR1\tJ1\t{bad}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 200
+        assert check_text(inp).has_failures("error")
+
+
+def test_demands_multiply_keyword_matches_engine() -> None:
+    base = build_minimal_inp(units="GPM", junctions=" J1\t0\t100")
+    mult = build_minimal_inp(
+        units="GPM", junctions=" J1\t0\t100", extra_sections="[DEMANDS]\n MULTIPLY\t2.5"
+    )
+    r_base = _run_epanet_22(base.encode("ascii"), solve=True)
+    r_mult = _run_epanet_22(mult.encode("ascii"), solve=True)
+    assert r_mult["node1_demand"] == pytest.approx(r_base["node1_demand"] * 2.5, rel=1e-5)
+    assert any(f.code == "W_DEMANDS_MULTIPLY_KEYWORD" for f in check_text(mult).findings)
+
+
+def test_demand_model_and_multiplier_match_engine() -> None:
+    pda = build_minimal_inp(extra_options=" Demand Model PDA\n Demand Multiplier 1.5")
+    eng = _run_epanet_22(pda.encode("ascii"))
+    assert eng["rc"] == 0
+    assert eng["demand_model"][0] == 1  # EN_PDA
+    assert eng["options"][4] == pytest.approx(1.5)  # EN_DEMANDMULT
+
+    # EPANET 3 DEMAND_MULTIPLIER 1.51 is accepted silently without changing demand mult!
+    e3 = build_minimal_inp(extra_options=" DEMAND_MULTIPLIER 1.51")
+    eng_e3 = _run_epanet_22(e3.encode("ascii"))
+    assert eng_e3["rc"] == 0
+    assert eng_e3["options"][4] == pytest.approx(1.0)
+    assert any(f.code == "W_INP_LINE_NOT_APPLIED" for f in check_text(e3).findings)
+
+
+def test_time_setting_and_units_match_engine() -> None:
+    inp = build_minimal_inp(times=" Dura 6 Hou\n Pattern Time 2:00\n Report Star 1:00")
+    eng = _run_epanet_22(inp.encode("ascii"))
+    assert eng["rc"] == 0
+    assert eng["times"][0] == 21600  # EN_DURATION = 6 hours
+
+    for bad in ("Duration 6 HR", "Pattern 2:00", "Total_Duration 6:00"):
+        inp_bad = build_minimal_inp(times=f" {bad}")
+        assert _run_epanet_22(inp_bad.encode("ascii"))["rc"] == 200
+
+
+def test_tank_overflow_token_matches_engine() -> None:
+    for ok in ("YES", "YESX", "NO", "NOX"):
+        inp = build_minimal_inp(
+            tanks=f" T1\t50\t5\t1\t10\t12\t0\t*\t{ok}",
+            pipes=" P1\tR1\tJ1\t1000\t12\t100\t0\tOPEN\n P2\tJ1\tT1\t1000\t12\t100\t0\tOPEN",
+        )
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 0
+        assert not check_text(inp).has_failures("error")
+    for bad in ("TRUE", "Y", "N"):
+        inp = build_minimal_inp(
+            tanks=f" T1\t50\t5\t1\t10\t12\t0\t*\t{bad}",
+            pipes=" P1\tR1\tJ1\t1000\t12\t100\t0\tOPEN\n P2\tJ1\tT1\t1000\t12\t100\t0\tOPEN",
+        )
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 200
+        assert check_text(inp).has_failures("error")
+
+
+def test_clock_meridiem_token_matches_engine() -> None:
+    for ok in ("6 AM", "6 PM", "6 AMX"):
+        inp = build_minimal_inp(times=f" Start Clocktime {ok}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 0
+    for bad in ("6 A", "6 P"):
+        inp = build_minimal_inp(times=f" Start Clocktime {bad}")
+        assert _run_epanet_22(inp.encode("ascii"))["rc"] == 200
+
+
+def test_nonpositive_roughness_and_audit_edge_cases_match_engine() -> None:
+    # EPANET 2.2 accepts non-positive roughness at EN_open (rc=0)
+    inp_zero_r = build_minimal_inp(pipes=" P1\tR1\tJ1\t1000\t12\t0\t0\tOPEN")
+    assert _run_epanet_22(inp_zero_r.encode("ascii"))["rc"] == 0
+    assert any(f.code == "W_ROUGHNESS_RANGE" for f in check_text(inp_zero_r, target="2.2").findings)
+    assert any(
+        f.code == "E_COMPAT_23_NONPOSITIVE_ROUGHNESS"
+        for f in check_text(inp_zero_r, target="2.3").findings
+    )
+
+    # RULE DISABLED and Emitter Back 0.5 load with rc=0 in EPANET 2.2
+    inp_ok = build_minimal_inp(
+        extra_options=" Emitter Back 0.5",
+        extra_sections="[RULES]\n RULE DISABLED\n IF SYSTEM CLOCKTIME >= 1 AM\n THEN PIPE P1 STATUS IS CLOSED",
+    )
+    assert _run_epanet_22(inp_ok.encode("ascii"))["rc"] == 0
+    assert not check_text(inp_ok, target="2.2").has_failures("error")
+
+    # Cross-type duplicate node ID rejected by EPANET 2.2 (rc=200)
+    inp_dup = build_minimal_inp(reservoirs=" R1\t100\n J1\t80")
+    assert _run_epanet_22(inp_dup.encode("ascii"))["rc"] == 200
+    assert any(f.code == "E_DUPLICATE_ID" for f in check_text(inp_dup).findings)
 
 
 def test_registry_headloss_and_valve_and_status_tokens_match_engine() -> None:
@@ -336,3 +479,17 @@ def test_registry_headloss_and_valve_and_status_tokens_match_engine() -> None:
                 coordinates=" R1\t0\t0\n J1\t50\t0\n J2\t100\t0",
             )
             assert _run_epanet_22(inp.encode("ascii"))["rc"] == 200, f"expected {spelling} rejected"
+
+
+def test_stress_sweep_over_all_wntr_bundled_inp_files() -> None:
+    wntr_root = Path(wntr.__file__).resolve().parent
+    inp_files = sorted(wntr_root.rglob("*.inp"))
+    assert len(inp_files) >= 1, "expected bundled WNTR test .inp files"
+    for path in inp_files:
+        rep_22 = check_file(path, target="2.2")
+        rep_23 = check_file(path, target="2.3")
+        assert rep_22.filename == str(path)
+        assert rep_23.filename == str(path)
+        for f in (*rep_22.findings, *rep_23.findings):
+            assert f.message_en.strip()
+            assert f.message_tr.strip()

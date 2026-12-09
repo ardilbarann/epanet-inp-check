@@ -276,10 +276,7 @@ _FAMILIES: list[TokenFamily] = [
         support=Support.FULL,
         round_trip=RoundTrip.CANONICAL_SPELLING,
         unsupported_behaviour="",
-        differential_tests=(
-            "test_section_header_spelling_matches_engine",
-            "test_end_terminates_file_for_engine_and_parser",
-        ),
+        differential_tests=("test_section_header_spelling_matches_engine",),
         tokens=tuple(
             Token(keyword=name, meaning=f"[{name}] section", export_spelling=name)
             for name in (
@@ -592,7 +589,7 @@ _FAMILIES: list[TokenFamily] = [
         support=Support.FULL,
         round_trip=RoundTrip.VERBATIM,
         unsupported_behaviour="",
-        differential_tests=("test_flow_unit_token_selects_engine_unit_system",),
+        differential_tests=("test_units_si_and_prefix_match_real_engine",),
         tokens=(
             Token(
                 "CFS",
@@ -731,7 +728,7 @@ _FAMILIES: list[TokenFamily] = [
         support=Support.FULL,
         round_trip=RoundTrip.VERBATIM,
         unsupported_behaviour="",
-        differential_tests=("test_headloss_formula_token_selects_engine_formula",),
+        differential_tests=("test_registry_headloss_and_valve_and_status_tokens_match_engine",),
         tokens=(
             Token(
                 "H-W",
@@ -766,7 +763,7 @@ _FAMILIES: list[TokenFamily] = [
         support=Support.FULL,
         round_trip=RoundTrip.CANONICAL_SPELLING,
         unsupported_behaviour="",
-        differential_tests=("test_link_status_token_selects_engine_status",),
+        differential_tests=("test_registry_headloss_and_valve_and_status_tokens_match_engine",),
         tokens=(
             Token(
                 "OPEN", "initially open", "OPEN", accepted=("OPEN", "OPENX"), rejected=("OP", "O")
@@ -797,7 +794,7 @@ _FAMILIES: list[TokenFamily] = [
         support=Support.FULL,
         round_trip=RoundTrip.CANONICAL_SPELLING,
         unsupported_behaviour="",
-        differential_tests=("test_valve_type_token_selects_engine_link_type",),
+        differential_tests=("test_registry_headloss_and_valve_and_status_tokens_match_engine",),
         tokens=(
             Token(
                 "PRV",
@@ -1153,7 +1150,7 @@ _FAMILIES: list[TokenFamily] = [
         unsupported_behaviour=(
             "Preserved verbatim in OptionsBlock.raw_lines; used to identify node-ID position."
         ),
-        differential_tests=("test_quality_trace_matches_engine",),
+        differential_tests=("test_unbalanced_and_quality_trace_match_real_engine",),
         tokens=(
             Token("TRACE", "water quality trace mode", "TRACE", accepted=("TRACE", "TRACES")),
         ),

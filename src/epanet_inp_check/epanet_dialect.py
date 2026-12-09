@@ -37,6 +37,7 @@ from epanet_inp_check.epanet_tokens import (
     keyword_of,
     resolve,
 )
+from epanet_inp_check.model.network import _epanet_split
 from epanet_inp_check.units import pressure_line_rejected_token
 
 DIALECT_NAME = "EPANET 3"
@@ -426,7 +427,7 @@ class _UnitsLine(Enum):
 
 def _units_line(line: str) -> _UnitsLine | None:
     text = line.split(";", 1)[0]
-    words = text.replace('"', " ").upper().split()
+    words = [tok.upper() for tok in _epanet_split(text.replace('"', " "))]
     if not words or keyword_of("option_keyword", words[0]) != OPTION_FLOW_UNITS:
         return None
     if '"' in text or check_options_line(text) is not None:

@@ -7,6 +7,7 @@ EPANET would interpret differently from standard parsers (``UnwritableText``).
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 from epanet_inp_check.epanet_text import UnwritableText, unwritable_text
@@ -63,7 +64,7 @@ if set(_SECTION_ORDER) | {END_SECTION} != _REGISTERED_SECTIONS:  # pragma: no co
 
 def _num(x: float) -> str:
     """Format a float cleanly without precision loss (1.0 -> '1')."""
-    if x == int(x) and abs(x) < 1e15:
+    if math.isfinite(x) and abs(x) < 1e15 and x.is_integer():
         return str(int(x))
     return repr(x)
 

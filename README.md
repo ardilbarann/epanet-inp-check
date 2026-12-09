@@ -80,12 +80,13 @@ All EPANET 2.2 token, quoting, line-break, and silent-acceptance behaviours enco
 | --- | --- | --- |
 | `UNITS SI` / `UNITS SIX` | Accepted (`rc=0`), solved as `LPS` (`flow_units=5`); `UNITS S` rejected (`rc=200`) | Resolved as `LPS` + `W_UNITS_SI_ALIAS` |
 | Embedded CR (`Units\rLPS`) | LF-only line split; `\r` is an in-line separator (`rc=0`, `LPS`), while `splitlines()` splits it | Parsed as `LPS` + `W_LINE_BREAK_DISCREPANCY` |
-| Embedded VT/FF (`Units\x0bLPS`) | Not a token separator in EPANET (`rc=0`, stays `GPM`), whereas Python splits on it | Parsed as 1 token + `W_LINE_BREAK_DISCREPANCY` |
+| Embedded VT/FF (`Units\x0bLPS`) | Not a token separator in EPANET (`rc=0`, stays `GPM`), whereas Python splits on it | Parsed as 1 token (stays `GPM`) + `W_LINE_BREAK_DISCREPANCY` + `E_UNWRITABLE_TEXT` |
 | Quoted header in `[COORDINATES]` / `[VERTICES]` (`"[OPTIONS]"`) | Treated as a live section header (`rc=0`, shifts active section and units) | `E_QUOTED_SECTION_HEADER` |
 | Two-token multi-word options (`Demand 1.51`, `Specific 0.8`, `Emitter 0.7`, `Minimum 5`, `Required 20`, `Pressure Exponent`, `Hydraulics Save`) | Accepted silently (`rc=0`) without applying any value (value must be in column 3) | `W_INP_LINE_NOT_APPLIED` |
 | `[OPTIONS] PRESSURE` unit rules | Ignored under US flow units (always `psi`); under SI, `PRESSURE PSI` coerced to metres (`m`), only `PRESSURE KPA` yields `kPa` | `W_PRESSURE_OPTION_IGNORED` / `I_PRESSURE_OPTION_NOT_EFFECTIVE` |
 | EPANET 3 dialect keywords (`FLOW_UNITS`, `DEMAND_MULTIPLIER`, `TOTAL_DURATION`, …) | Refused (`rc=200`) or prefix-matched without applying value (`rc=0`) | `E_INP_LINE_REFUSED` / `W_INP_LINE_NOT_APPLIED` + `E_INP_DIALECT` / `W_INP_DIALECT` |
 | `[DEMANDS]` rows vs `[JUNCTIONS]` column & `MULT*` keyword | `[DEMANDS]` rows replace junction column; any `MULT*` first token sets global multiplier | `W_DEMAND_DOUBLE_DEFINITION` / `W_DEMANDS_MULTIPLY_KEYWORD` |
+| Cross-type duplicate node/link IDs, missing `[DEMANDS]`/`[STATUS]`/`GPV` refs, invalid `[TANKS]` overflow | Rejected by EPANET 2.2.0 (`rc=200`) | `E_DUPLICATE_ID`, `E_DEMAND_NODE_MISSING`, `E_STATUS_LINK_MISSING`, `E_STATUS_VALUE_INVALID`, `E_CURVE_MISSING`, `E_PARSE_ERROR` |
 | 2.3-only syntax (`[LEAKAGE]`, `PCV`, `DISABLED` controls, `EMITTER BACKFLOW YES`, `PRESSURE BAR`/`FEET`) | Rejected by EPANET 2.2.0 (`rc=200`) | `E_COMPAT_23_FEATURE` (under `--target 2.2`) |
 | Non-positive pipe roughness (`0`, `-5`) | Accepted at `EN_open` in EPANET 2.2.0 (`rc=0`) | `W_ROUGHNESS_RANGE` (`2.2`) / `E_COMPAT_23_NONPOSITIVE_ROUGHNESS` (`2.3`) |
 

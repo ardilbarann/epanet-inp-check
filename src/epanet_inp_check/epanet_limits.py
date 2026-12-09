@@ -156,6 +156,9 @@ def engine_input_violations(data: bytes) -> list[InputLimitViolation]:
                         break
                     section = name
                     exempt = name in UNINTERPRETED_SECTIONS
+                else:
+                    section = None
+                    exempt = False
                 continue
         if exempt or len(line) <= _SHORTEST_LIMIT:
             continue

@@ -15,12 +15,15 @@ Target ``"2.3"`` flags EPANET 2.3 migration issues (static rules based on the
 documented EPANET 2.3 specification):
 - Deprecated ``[DEMANDS]`` global ``MULTIPLY`` lines (``W_COMPAT_23_DEPRECATED``)
 - Non-positive pipe roughness upgraded to error (``E_COMPAT_23_NONPOSITIVE_ROUGHNESS``)
-- Locale comma decimals such as ``1,5`` in numeric columns (``E_COMPAT_23_COMMA_DECIMAL``)
+- Locale comma decimals such as ``1,5`` or ``,5`` in numeric columns
+  (``E_COMPAT_23_COMMA_DECIMAL``)
+- Invalid ``EMITTER BACKFLOW`` values (must be ``YES`` or ``NO``)
 - Self-loop links are emitted as ``E_SELF_LOOP`` by the validation engine when targeting 2.3.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Literal
 
@@ -31,10 +34,10 @@ from epanet_inp_check.epanet_tokens import (
     PUMP_SPEED,
     TOKEN_REGISTRY,
     VALVE_TYPE_GPV,
+    epanet_option_tokens,
     keyword_of,
 )
 from epanet_inp_check.inp.parser import ParseResult
-from epanet_inp_check.model.network import _epanet_split
 from epanet_inp_check.units import (
     PRESSURE_OPTION_SYMBOL,
     parse_pressure_option,
@@ -42,8 +45,9 @@ from epanet_inp_check.units import (
 )
 from epanet_inp_check.validation.engine import Finding
 
-_COMMA_DECIMAL_RE = re.compile(r"^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$")
+_COMMA_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+,\d+|,\d+)(?:[eE][+-]?\d+)?$")
 _OPTION_EMITTER = keyword_of("option_keyword", "EMITTER")
+_OPTION_UNBALANCED = keyword_of("option_keyword", "UNBALANCED")
 
 # Sections whose fixed columns are numeric (0-based token indices).
 _FIXED_NUMERIC_COLUMNS: dict[str, tuple[int, ...]] = {
@@ -56,6 +60,10 @@ _FIXED_NUMERIC_COLUMNS: dict[str, tuple[int, ...]] = {
     "COORDINATES": (1, 2),
     "VERTICES": (1, 2),
     "EMITTERS": (1,),
+    "LEAKAGE": (1, 2),
+    "QUALITY": (1,),
+    "SOURCES": (2,),
+    "MIXING": (2,),
 }
 
 _SINGLE_NUMERIC_OPTIONS = frozenset(
@@ -88,12 +96,26 @@ _OPTION_DEMAND = keyword_of("option_keyword", "DEMAND")
 
 
 def _strip_comment_tokens(raw_line: str) -> list[str]:
-    data = raw_line.lstrip("\ufeff").split(";", 1)[0].replace("\r", " ").strip(" \t")
-    return _epanet_split(data)
+    """Tokenise using EPANET's quote-aware tokeniser so quoted tokens cannot bypass checks."""
+    data = raw_line.split(";", 1)[0].replace("\r", " ").strip(" \t")
+    tokens, _ = epanet_option_tokens(data)
+    return tokens
 
 
 def _is_comma_decimal(token: str) -> bool:
     return bool(_COMMA_DECIMAL_RE.fullmatch(token))
+
+
+def _is_finite_float(token: str) -> bool:
+    try:
+        return math.isfinite(float(token))
+    except ValueError:
+        return False
+
+
+def _is_rule_header_line(tokens: list[str]) -> bool:
+    """True for a 2-token ``RULE <name>`` header line (where ``RULE DISABLED`` is a name)."""
+    return len(tokens) == 2 and tokens[0].upper().startswith("RULE")
 
 
 def _check_22_compat(parse_result: ParseResult) -> list[Finding]:
@@ -195,24 +217,28 @@ def _check_22_compat(parse_result: ParseResult) -> list[Finding]:
     for sec in ("CONTROLS", "RULES"):
         for line_no, raw_line in parse_result.section_lines.get(sec, ()):
             tokens = _strip_comment_tokens(raw_line)
-            if tokens and tokens[-1].upper() == "DISABLED":
-                add(
-                    Finding(
-                        code="E_COMPAT_23_FEATURE",
-                        severity="error",
-                        line_no=line_no,
-                        section=sec,
-                        message_en=(
-                            f"trailing 'DISABLED' keyword in [{sec}] is an EPANET 2.3 feature "
-                            f"that EPANET 2.2 rejects"
-                        ),
-                        message_tr=(
-                            f"[{sec}] bölümündeki satır sonu 'DISABLED' anahtar sözcüğü EPANET "
-                            f"2.3 özelliğidir ve EPANET 2.2 tarafından reddedilir"
-                        ),
-                        details={"feature": "disabled_control", "line_no": line_no, "section": sec},
-                    )
+            if not tokens or tokens[-1].upper() != "DISABLED":
+                continue
+            if sec == "RULES" and _is_rule_header_line(tokens):
+                # `RULE DISABLED` is a valid EPANET 2.2 rule name, not the 2.3 DISABLED clause.
+                continue
+            add(
+                Finding(
+                    code="E_COMPAT_23_FEATURE",
+                    severity="error",
+                    line_no=line_no,
+                    section=sec,
+                    message_en=(
+                        f"trailing 'DISABLED' keyword in [{sec}] is an EPANET 2.3 feature "
+                        f"that EPANET 2.2 rejects"
+                    ),
+                    message_tr=(
+                        f"[{sec}] bölümündeki satır sonu 'DISABLED' anahtar sözcüğü EPANET "
+                        f"2.3 özelliğidir ve EPANET 2.2 tarafından reddedilir"
+                    ),
+                    details={"feature": "disabled_control", "line_no": line_no, "section": sec},
                 )
+            )
 
     # 4. EMITTER BACKFLOW and PRESSURE unit options in [OPTIONS]
     units_established = net.options.flow_units_source is not FlowUnitsSource.UNRECOGNISED
@@ -221,7 +247,13 @@ def _check_22_compat(parse_result: ParseResult) -> list[Finding]:
         if len(tokens) < 2:
             continue
         opt_kw = keyword_of("option_keyword", tokens[0].upper())
-        if opt_kw == _OPTION_EMITTER and tokens[1].upper().startswith("BACK"):
+        # Guard against EPANET 2.2 `Emitter Back 0.5` where column 3 is a valid numeric
+        # exponent (2.2 ignores column 2 and reads column 3 as emitter exponent).
+        if (
+            opt_kw == _OPTION_EMITTER
+            and tokens[1].upper().startswith("BACK")
+            and (len(tokens) < 3 or not _is_finite_float(tokens[2]))
+        ):
             add(
                 Finding(
                     code="E_COMPAT_23_FEATURE",
@@ -246,7 +278,7 @@ def _check_22_compat(parse_result: ParseResult) -> list[Finding]:
             continue
 
         if opt_kw == OPTION_PRESSURE:
-            data = raw_line.lstrip("\ufeff").split(";", 1)[0].replace("\r", " ").strip(" \t")
+            data = raw_line.split(";", 1)[0].replace("\r", " ").strip(" \t")
             rejected = pressure_line_rejected_token(data)
             if rejected is not None and (
                 rejected.upper().startswith("BAR") or rejected.upper().startswith("FEET")
@@ -411,7 +443,37 @@ def _check_23_compat(parse_result: ParseResult) -> list[Finding]:
                 )
             )
 
-    # 3. Locale comma decimals (e.g. 1,5) in numeric columns
+    # 3. Validate EPANET 2.3 EMITTER BACKFLOW value (YES or NO)
+    for line_no, raw_line in parse_result.section_lines.get("OPTIONS", ()):
+        tokens = _strip_comment_tokens(raw_line)
+        if len(tokens) >= 2:
+            opt_kw = keyword_of("option_keyword", tokens[0].upper())
+            if opt_kw == _OPTION_EMITTER and tokens[1].upper().startswith("BACK"):
+                val = tokens[2].upper() if len(tokens) >= 3 else ""
+                if not (val.startswith("YES") or val.startswith("NO")):
+                    add(
+                        Finding(
+                            code="E_PARSE_ERROR",
+                            severity="error",
+                            line_no=line_no,
+                            section="OPTIONS",
+                            message_en=(
+                                f"[OPTIONS] EMITTER BACKFLOW expects YES or NO (got '{val or '<missing>'}')"
+                            ),
+                            message_tr=(
+                                f"[OPTIONS] EMITTER BACKFLOW seçeneği YES veya NO bekler "
+                                f"(bulunan: '{val or '<eksik>'}')"
+                            ),
+                            details={
+                                "feature": "emitter_backflow",
+                                "value": val,
+                                "line_no": line_no,
+                                "section": "OPTIONS",
+                            },
+                        )
+                    )
+
+    # 4. Locale comma decimals (e.g. 1,5 or ,5) in numeric columns across sections
     def report_comma(line_no: int, section: str, token: str, column: int) -> None:
         add(
             Finding(
@@ -469,6 +531,27 @@ def _check_23_compat(parse_result: ParseResult) -> list[Finding]:
                 report_comma(line_no, "PUMPS", tokens[i + 1], i + 1)
             i += 2
 
+    for line_no, raw_line in parse_result.section_lines.get("REACTIONS", ()):
+        tokens = _strip_comment_tokens(raw_line)
+        if len(tokens) >= 3 and _is_comma_decimal(tokens[2]):
+            report_comma(line_no, "REACTIONS", tokens[2], 2)
+
+    for line_no, raw_line in parse_result.section_lines.get("ENERGY", ()):
+        tokens = _strip_comment_tokens(raw_line)
+        if len(tokens) >= 3 and tokens[0].upper().startswith(("GLOB", "DEM")) and _is_comma_decimal(
+            tokens[2]
+        ):
+            report_comma(line_no, "ENERGY", tokens[2], 2)
+        elif len(tokens) >= 4 and tokens[0].upper().startswith("PUMP") and _is_comma_decimal(
+            tokens[3]
+        ):
+            report_comma(line_no, "ENERGY", tokens[3], 3)
+
+    for line_no, raw_line in parse_result.section_lines.get("STATUS", ()):
+        tokens = _strip_comment_tokens(raw_line)
+        if len(tokens) >= 2 and _is_comma_decimal(tokens[-1]):
+            report_comma(line_no, "STATUS", tokens[-1], len(tokens) - 1)
+
     for line_no, raw_line in parse_result.section_lines.get("OPTIONS", ()):
         tokens = _strip_comment_tokens(raw_line)
         if len(tokens) < 2:
@@ -481,7 +564,7 @@ def _check_23_compat(parse_result: ParseResult) -> list[Finding]:
             and _is_comma_decimal(tokens[2])
             and (
                 opt_kw in _THIRD_NUMERIC_OPTIONS
-                or opt_kw == _OPTION_DEMAND
+                or opt_kw in (_OPTION_DEMAND, _OPTION_UNBALANCED)
                 or (
                     opt_kw == OPTION_PRESSURE
                     and keyword_of("pressure_sub_option", tokens[1].upper()) is not None

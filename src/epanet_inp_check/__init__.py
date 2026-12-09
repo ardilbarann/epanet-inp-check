@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
-
+from epanet_inp_check._version import __version__
 from epanet_inp_check.checker import CheckReport, check_bytes, check_file, check_text
 from epanet_inp_check.diff import (
     ElementChange,
@@ -26,6 +25,7 @@ from epanet_inp_check.formatters import (
 from epanet_inp_check.inp.encoding import (
     SUPPORTED_ENCODINGS,
     DecodedSource,
+    UndecodableInputError,
     UndecodableUploadError,
     decode_inp,
 )
@@ -72,6 +72,7 @@ __all__ = [
     "SemanticDiff",
     "Tank",
     "TimesBlock",
+    "UndecodableInputError",
     "UndecodableUploadError",
     "UnitSystem",
     "ValidationReport",

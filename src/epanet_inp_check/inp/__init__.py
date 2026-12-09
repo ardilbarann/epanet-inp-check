@@ -1,6 +1,7 @@
 from epanet_inp_check.inp.encoding import (
     SUPPORTED_ENCODINGS,
     DecodedSource,
+    UndecodableInputError,
     UndecodableUploadError,
     decode_inp,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "LocatedReading",
     "ParseIssue",
     "ParseResult",
+    "UndecodableInputError",
     "UndecodableUploadError",
     "decode_inp",
     "parse_inp",

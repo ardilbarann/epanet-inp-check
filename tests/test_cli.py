@@ -69,6 +69,28 @@ def test_cli_diff_subcommand_and_exit_code(
     assert main(["diff", str(a), str(a), "--exit-code"]) == 0
     capsys.readouterr()
 
+    # --target 2.3 on diff works cleanly for EPANET 2.3 PCV valves
+    v23a = tmp_path / "v23a.inp"
+    v23b = tmp_path / "v23b.inp"
+    v23a.write_text(
+        build_minimal_inp(
+            units="LPS",
+            valves=" V1\tR1\tJ1\t150\tPCV\t50\t0\tC1",
+            extra_sections="[CURVES]\n C1\t0\t1",
+        ),
+        encoding="utf-8",
+    )
+    v23b.write_text(
+        build_minimal_inp(
+            units="LPS",
+            valves=" V1\tR1\tJ1\t150\tPCV\t50\t0\tC1",
+            extra_sections="[CURVES]\n C1\t0\t1",
+        ),
+        encoding="utf-8",
+    )
+    assert main(["diff", str(v23a), str(v23b), "--target", "2.3", "--exit-code"]) == 0
+    capsys.readouterr()
+
 
 def test_cli_error_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # Missing file -> exit 2
@@ -80,6 +102,14 @@ def test_cli_error_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     bad.write_bytes(b"\x81\x8d\x8f")
     assert main(["check", str(bad)]) == 2
     assert "error reading" in capsys.readouterr().err
+
+    # Negative or NaN --float-tol -> exit 2
+    good = tmp_path / "good.inp"
+    good.write_text(build_minimal_inp(units="LPS"), encoding="utf-8")
+    assert main(["diff", str(good), str(good), "--float-tol", "-0.1"]) == 2
+    assert "--float-tol" in capsys.readouterr().err
+    assert main(["diff", str(good), str(good), "--float-tol", "nan"]) == 2
+    assert "--float-tol" in capsys.readouterr().err
 
     # Invalid CLI option -> exit 2
     assert main(["--not-a-valid-flag"]) == 2

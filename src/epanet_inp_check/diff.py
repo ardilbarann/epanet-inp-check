@@ -2,12 +2,12 @@
 
 Compares two parsed canonical ``Network`` objects ignoring row ordering,
 whitespace, comments, and floating-point noise within ``float_tol``. Produces
-field-level element changes plus engineering summary deltas (node count, link
-count, total base demand, total pipe length, and flow units).
+field-level element changes plus unit-aware engineering summary deltas.
 """
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
@@ -15,9 +15,57 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from epanet_inp_check.epanet_dialect import FlowUnitsSource
+from epanet_inp_check.epanet_tokens import (
+    DEMAND_SUB_MODEL,
+    LINK_STATUS_CLOSED,
+    LINK_STATUS_OPEN,
+    OPTION_DEMAND,
+    OPTION_FLOW_UNITS,
+    OPTION_HEADLOSS,
+    OPTION_PRESSURE,
+    OPTION_SPECIFIC_GRAVITY,
+    TOKEN_REGISTRY,
+    VALVE_TYPE_GPV,
+    canonical,
+    epanet_option_tokens,
+    keyword_of,
+)
 from epanet_inp_check.inp.encoding import decode_inp
 from epanet_inp_check.inp.parser import parse_inp
-from epanet_inp_check.model.network import DemandCategory, Network
+from epanet_inp_check.model.network import (
+    Network,
+    _epanet_split,
+    _time_key,
+    parse_time_value,
+)
+from epanet_inp_check.units import unit_for
+
+_OPTION_EMITTER = keyword_of("option_keyword", "EMITTER")
+_OPTION_UNBALANCED = keyword_of("option_keyword", "UNBALANCED")
+_OPTION_QUALITY = keyword_of("option_keyword", "QUALITY")
+_OPTION_MINIMUM = keyword_of("option_keyword", "MINIMUM")
+_OPTION_REQUIRED = keyword_of("option_keyword", "REQUIRED")
+_SINGLE_NUMERIC_OPTIONS = frozenset(
+    kw
+    for name in (
+        "VISCOSITY",
+        "DIFFUSIVITY",
+        "TRIALS",
+        "ACCURACY",
+        "TOLERANCE",
+        "HEADERROR",
+        "FLOWCHANGE",
+        "CHECKFREQ",
+        "MAXCHECK",
+        "DAMPLIMIT",
+        "SEGMENTS",
+        "HTOL",
+        "QTOL",
+        "RQTOL",
+        "PRECISION",
+    )
+    if (kw := keyword_of("option_keyword", name)) is not None
+)
 
 
 class FieldChange(BaseModel):
@@ -47,12 +95,18 @@ class SemanticDiff(BaseModel):
     link_count_delta: int = 0
     total_base_demand_old: float = 0.0
     total_base_demand_new: float = 0.0
-    total_base_demand_delta: float = 0.0
+    total_base_demand_delta: float | None = 0.0
     total_pipe_length_old: float = 0.0
     total_pipe_length_new: float = 0.0
-    total_pipe_length_delta: float = 0.0
+    total_pipe_length_delta: float | None = 0.0
     flow_units_old: str | None = None
     flow_units_new: str | None = None
+    length_units_old: str | None = None
+    length_units_new: str | None = None
+    demand_units_comparable: bool = True
+    length_units_comparable: bool = True
+    parse_errors_old: int = 0
+    parse_errors_new: int = 0
     is_equivalent: bool = True
 
     def summary(self) -> dict[str, int]:
@@ -60,6 +114,14 @@ class SemanticDiff(BaseModel):
         removed = sum(1 for c in self.changes if c.change_type == "removed")
         modified = sum(1 for c in self.changes if c.change_type == "modified")
         return {"added": added, "removed": removed, "modified": modified}
+
+
+def _try_float(token: str) -> float | None:
+    try:
+        val = float(token)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
 
 
 def _values_equal(a: Any, b: Any, tol: float) -> bool:
@@ -112,6 +174,21 @@ def _compare_models(
                 nv_cmp = _normalize_demand_value(nv, ignore_zero=True, tol=tol)
                 if _values_equal(ov_cmp, nv_cmp, tol):
                     continue
+            elif (
+                category == "valve"
+                and key == "setting"
+                and str(old_data.get("valve_type", "")).upper() != VALVE_TYPE_GPV
+                and str(new_data.get("valve_type", "")).upper() != VALVE_TYPE_GPV
+                and isinstance(ov, str)
+                and isinstance(nv, str)
+            ):
+                of = _try_float(ov)
+                nf = _try_float(nv)
+                if of is not None and nf is not None:
+                    if _values_equal(of, nf, tol):
+                        continue
+                elif ov == nv:
+                    continue
             elif _values_equal(ov, nv, tol):
                 continue
             field_changes.append(FieldChange(field=key, old=ov, new=nv))
@@ -127,42 +204,147 @@ def _compare_models(
     return changes
 
 
-def _normalize_lines(lines: list[str], *, uppercase_first: bool = False) -> list[str]:
+def _normalize_lines(lines: list[str]) -> list[str]:
     out: list[str] = []
     for raw in lines:
         data = raw.split(";", 1)[0].strip()
         if not data:
             continue
-        parts = data.split()
-        if uppercase_first and parts:
-            parts[0] = parts[0].upper()
-        out.append(" ".join(parts))
+        out.append(" ".join(data.split()))
     return out
 
 
-def _compare_option_like(
+def _resolve_options_map(raw_lines: list[str]) -> dict[str, Any]:
+    """Resolve ``[OPTIONS]`` lines into canonical last-wins ``{option_key: value}``."""
+    resolved: dict[str, Any] = {}
+    for raw in raw_lines:
+        tokens, _ = epanet_option_tokens(raw)
+        if not tokens:
+            continue
+        first_up = tokens[0].upper()
+        opt_kw = keyword_of("option_keyword", first_up)
+        if opt_kw is None:
+            resolved[first_up] = tuple(tokens[1:])
+            continue
+        if len(tokens) < 2:
+            resolved[f"UNSET:{first_up}"] = ()
+            continue
+
+        if opt_kw == OPTION_FLOW_UNITS:
+            resolved["UNITS"] = canonical("flow_units", tokens[1]) or tokens[1].upper()
+        elif opt_kw == OPTION_HEADLOSS:
+            resolved["HEADLOSS"] = canonical("headloss_formula", tokens[1]) or tokens[1].upper()
+        elif opt_kw == OPTION_PRESSURE:
+            if keyword_of("pressure_sub_option", tokens[1].upper()) is not None:
+                if len(tokens) >= 3:
+                    val_f = _try_float(tokens[2])
+                    resolved["PRESSURE EXPONENT"] = (
+                        val_f if val_f is not None else tokens[2].upper()
+                    )
+                else:
+                    resolved["UNSET:PRESSURE EXPONENT"] = tuple(tokens[1:])
+            else:
+                resolved["PRESSURE"] = canonical("pressure_units", tokens[1]) or tokens[1].upper()
+        elif opt_kw == OPTION_DEMAND:
+            if len(tokens) >= 3:
+                if keyword_of("demand_option_sub_keyword", tokens[1].upper()) == DEMAND_SUB_MODEL:
+                    resolved["DEMAND MODEL"] = (
+                        canonical("demand_model_value", tokens[2]) or tokens[2].upper()
+                    )
+                else:
+                    val_f = _try_float(tokens[2])
+                    resolved["DEMAND MULTIPLIER"] = (
+                        val_f if val_f is not None else tokens[2].upper()
+                    )
+            else:
+                resolved[f"UNSET:{first_up}"] = tuple(tokens[1:])
+        elif opt_kw == OPTION_SPECIFIC_GRAVITY:
+            if len(tokens) >= 3:
+                val_f = _try_float(tokens[2])
+                resolved["SPECIFIC GRAVITY"] = val_f if val_f is not None else tokens[2]
+            else:
+                resolved[f"UNSET:{first_up}"] = tuple(tokens[1:])
+        elif opt_kw == _OPTION_EMITTER:
+            if len(tokens) >= 3 and tokens[1].upper().startswith("BACK"):
+                resolved["EMITTER BACKFLOW"] = tokens[2].upper()
+            elif len(tokens) >= 3:
+                val_f = _try_float(tokens[2])
+                resolved["EMITTER EXPONENT"] = val_f if val_f is not None else tokens[2]
+            else:
+                resolved[f"UNSET:{first_up}"] = tuple(tokens[1:])
+        elif opt_kw in (_OPTION_MINIMUM, _OPTION_REQUIRED):
+            key_name = "MINIMUM PRESSURE" if opt_kw == _OPTION_MINIMUM else "REQUIRED PRESSURE"
+            if len(tokens) >= 3:
+                val_f = _try_float(tokens[2])
+                resolved[key_name] = val_f if val_f is not None else tokens[2]
+            else:
+                resolved[f"UNSET:{first_up}"] = tuple(tokens[1:])
+        elif opt_kw == _OPTION_UNBALANCED:
+            mode = tokens[1].upper()
+            if len(tokens) >= 3:
+                extra_f = _try_float(tokens[2])
+                resolved["UNBALANCED"] = (mode, extra_f if extra_f is not None else tokens[2])
+            else:
+                resolved["UNBALANCED"] = (mode,)
+        elif opt_kw == _OPTION_QUALITY:
+            resolved["QUALITY"] = tuple(
+                tok.upper() if idx == 0 and tok.upper() in ("NONE", "AGE", "TRACE") else tok
+                for idx, tok in enumerate(tokens[1:])
+            )
+        elif opt_kw in _SINGLE_NUMERIC_OPTIONS:
+            key_name = canonical("option_keyword", first_up) or first_up
+            val_f = _try_float(tokens[1])
+            resolved[key_name] = val_f if val_f is not None else tokens[1]
+        else:
+            key_name = canonical("option_keyword", first_up) or first_up
+            resolved[key_name] = tuple(tokens[1:])
+    return resolved
+
+
+def _resolve_times_map(raw_lines: list[str]) -> dict[str, Any]:
+    """Resolve ``[TIMES]`` lines under EPANET's last-wins rule with numeric seconds."""
+    resolved: dict[str, Any] = {}
+    for raw in raw_lines:
+        data = raw.split(";", 1)[0].strip()
+        if not data:
+            continue
+        key_info = _time_key(data)
+        if key_info is None:
+            parts = data.split()
+            resolved[parts[0].upper()] = " ".join(parts[1:])
+            continue
+        setting, sub, count = key_info
+        key_name = f"{setting}:{sub}" if sub else setting
+        val_str = " ".join(data.split()[count:])
+        seconds = parse_time_value(val_str)
+        if seconds is not None and math.isfinite(seconds):
+            resolved[key_name] = seconds
+        else:
+            resolved[key_name] = " ".join(val_str.upper().split())
+    return resolved
+
+
+def _compare_keyed_section(
     category: str,
-    old_lines: list[str],
-    new_lines: list[str],
+    element_id: str,
+    old_map: dict[str, Any],
+    new_map: dict[str, Any],
+    *,
+    tol: float,
 ) -> list[ElementChange]:
-    """Compare [OPTIONS] or [TIMES] lines ignoring comments, spacing, and declaration order."""
-    old_norm = sorted(_normalize_lines(old_lines, uppercase_first=True))
-    new_norm = sorted(_normalize_lines(new_lines, uppercase_first=True))
-    if old_norm == new_norm:
-        return []
-    old_set = set(old_norm)
-    new_set = set(new_norm)
     fields: list[FieldChange] = []
-    removed = sorted(old_set - new_set)
-    added = sorted(new_set - old_set)
-    if removed or added:
-        fields.append(FieldChange(field="lines", old=old_norm, new=new_norm))
-    else:
-        fields.append(FieldChange(field="lines", old=old_norm, new=new_norm))
+    for key in sorted(set(old_map) | set(new_map)):
+        ov = old_map.get(key)
+        nv = new_map.get(key)
+        if key in old_map and key in new_map and _values_equal(ov, nv, tol):
+            continue
+        fields.append(FieldChange(field=key, old=ov, new=nv))
+    if not fields:
+        return []
     return [
         ElementChange(
             category=category,
-            element_id=category.upper(),
+            element_id=element_id,
             change_type="modified",
             fields=fields,
         )
@@ -170,25 +352,80 @@ def _compare_option_like(
 
 
 def _compare_demands(
-    old_demands: list[DemandCategory],
-    new_demands: list[DemandCategory],
+    old_net: Network,
+    new_net: Network,
     *,
     tol: float,
     ignore_zero_demands: bool,
 ) -> list[ElementChange]:
-    def group(rows: list[DemandCategory]) -> dict[str, list[tuple[float, str | None]]]:
-        grouped: dict[str, list[tuple[float, str | None]]] = defaultdict(list)
-        for row in rows:
-            if ignore_zero_demands and abs(row.base_demand) <= tol:
-                continue
-            grouped[row.junction_id].append((row.base_demand, row.pattern))
-        for jid in grouped:
-            grouped[jid].sort(key=lambda item: (item[1] or "", item[0]))
-        return grouped
+    mult_kw = TOKEN_REGISTRY["demands_keyword"]
 
-    old_g = group(old_demands)
-    new_g = group(new_demands)
+    def group(net: Network) -> tuple[dict[str, list[tuple[float, str | None]]], float | None]:
+        raw_grouped: dict[str, list[tuple[float, str | None]]] = defaultdict(list)
+        last_mult: float | None = None
+        for row in net.demands:
+            if mult_kw.resolve(row.junction_id) is not None:
+                # Never skip global MULT* multiplier lines (even MULTIPLY 0!).
+                last_mult = row.base_demand
+                continue
+            raw_grouped[row.junction_id].append((row.base_demand, row.pattern))
+
+        grouped: dict[str, list[tuple[float, str | None]]] = {}
+        for jid, rows in raw_grouped.items():
+            if ignore_zero_demands:
+                junc = net.junctions.get(jid)
+                col_nonzero = (
+                    junc is not None
+                    and junc.base_demand is not None
+                    and abs(junc.base_demand) > tol
+                )
+                nonzero_rows = [r for r in rows if abs(r[0]) > tol]
+                if nonzero_rows:
+                    kept = nonzero_rows
+                elif col_nonzero:
+                    # `[DEMANDS] J1 0` overrides non-zero `[JUNCTIONS]` column demand to 0!
+                    kept = [(0.0, None)]
+                else:
+                    continue
+            else:
+                kept = rows
+            kept.sort(key=lambda item: (item[1] or "", item[0]))
+            grouped[jid] = kept
+        return grouped, last_mult
+
+    old_g, old_mult = group(old_net)
+    new_g, new_mult = group(new_net)
     changes: list[ElementChange] = []
+
+    if old_mult is not None or new_mult is not None:
+        if old_mult is None:
+            changes.append(
+                ElementChange(
+                    category="demand",
+                    element_id="MULTIPLY",
+                    change_type="added",
+                    fields=[FieldChange(field="multiplier", old=None, new=new_mult)],
+                )
+            )
+        elif new_mult is None:
+            changes.append(
+                ElementChange(
+                    category="demand",
+                    element_id="MULTIPLY",
+                    change_type="removed",
+                    fields=[FieldChange(field="multiplier", old=old_mult, new=None)],
+                )
+            )
+        elif not _values_equal(old_mult, new_mult, tol):
+            changes.append(
+                ElementChange(
+                    category="demand",
+                    element_id="MULTIPLY",
+                    change_type="modified",
+                    fields=[FieldChange(field="multiplier", old=old_mult, new=new_mult)],
+                )
+            )
+
     for jid in sorted(set(new_g) - set(old_g)):
         changes.append(ElementChange(category="demand", element_id=jid, change_type="added"))
     for jid in sorted(set(old_g) - set(new_g)):
@@ -206,6 +443,106 @@ def _compare_demands(
                     element_id=jid,
                     change_type="modified",
                     fields=[FieldChange(field="categories", old=ov, new=nv)],
+                )
+            )
+    return changes
+
+
+def _normalize_status_entry(raw: str) -> tuple[tuple[str, ...], str | float]:
+    """Normalize a ``[STATUS]`` entry preserving link-ID case in range bounds."""
+    tokens = _epanet_split(raw)
+    if not tokens:
+        return (), ""
+    bounds = tuple(tokens[:-1])
+    val_tok = tokens[-1]
+    kw = canonical("link_status", val_tok)
+    if kw in (LINK_STATUS_OPEN, LINK_STATUS_CLOSED):
+        return bounds, kw
+    val_f = _try_float(val_tok)
+    if val_f is not None:
+        return bounds, val_f
+    return bounds, val_tok.upper()
+
+
+def _compare_status(
+    old_status: dict[str, str], new_status: dict[str, str], *, tol: float
+) -> list[ElementChange]:
+    changes: list[ElementChange] = []
+    for lid in sorted(set(new_status) - set(old_status)):
+        changes.append(ElementChange(category="status", element_id=lid, change_type="added"))
+    for lid in sorted(set(old_status) - set(new_status)):
+        changes.append(ElementChange(category="status", element_id=lid, change_type="removed"))
+    for lid in sorted(set(old_status) & set(new_status)):
+        old_bounds, old_val = _normalize_status_entry(old_status[lid])
+        new_bounds, new_val = _normalize_status_entry(new_status[lid])
+        if old_bounds == new_bounds and _values_equal(old_val, new_val, tol):
+            continue
+        changes.append(
+            ElementChange(
+                category="status",
+                element_id=lid,
+                change_type="modified",
+                fields=[FieldChange(field="status", old=old_status[lid], new=new_status[lid])],
+            )
+        )
+    return changes
+
+
+def _compare_coordinates(
+    old_coords: dict[str, tuple[float, float]],
+    new_coords: dict[str, tuple[float, float]],
+    *,
+    tol: float,
+) -> list[ElementChange]:
+    changes: list[ElementChange] = []
+    for nid in sorted(set(new_coords) - set(old_coords)):
+        changes.append(ElementChange(category="coordinate", element_id=nid, change_type="added"))
+    for nid in sorted(set(old_coords) - set(new_coords)):
+        changes.append(ElementChange(category="coordinate", element_id=nid, change_type="removed"))
+    for nid in sorted(set(old_coords) & set(new_coords)):
+        if not _values_equal(old_coords[nid], new_coords[nid], tol):
+            changes.append(
+                ElementChange(
+                    category="coordinate",
+                    element_id=nid,
+                    change_type="modified",
+                    fields=[
+                        FieldChange(
+                            field="xy",
+                            old=list(old_coords[nid]),
+                            new=list(new_coords[nid]),
+                        )
+                    ],
+                )
+            )
+    return changes
+
+
+def _compare_vertices(
+    old_verts: dict[str, list[tuple[float, float]]],
+    new_verts: dict[str, list[tuple[float, float]]],
+    *,
+    tol: float,
+) -> list[ElementChange]:
+    changes: list[ElementChange] = []
+    for lid in sorted(set(new_verts) - set(old_verts)):
+        changes.append(ElementChange(category="vertex", element_id=lid, change_type="added"))
+    for lid in sorted(set(old_verts) - set(new_verts)):
+        changes.append(ElementChange(category="vertex", element_id=lid, change_type="removed"))
+    for lid in sorted(set(old_verts) & set(new_verts)):
+        if not _values_equal(old_verts[lid], new_verts[lid], tol):
+            changes.append(
+                ElementChange(
+                    category="vertex",
+                    element_id=lid,
+                    change_type="modified",
+                    fields=[
+                        FieldChange(
+                            field="points",
+                            old=[list(p) for p in old_verts[lid]],
+                            new=[list(p) for p in new_verts[lid]],
+                        )
+                    ],
                 )
             )
     return changes
@@ -268,8 +605,13 @@ def diff_networks(
     new_label: str = "<new>",
     float_tol: float = 1e-9,
     ignore_zero_demands: bool = False,
+    parse_errors_old: int = 0,
+    parse_errors_new: int = 0,
 ) -> SemanticDiff:
     """Compute a semantic diff between two canonical ``Network`` objects."""
+    if not math.isfinite(float_tol) or float_tol < 0:
+        raise ValueError(f"float_tol must be a finite non-negative number, got {float_tol!r}")
+
     changes: list[ElementChange] = []
 
     for category, attr in (
@@ -294,34 +636,46 @@ def diff_networks(
 
     changes.extend(
         _compare_demands(
-            old_net.demands,
-            new_net.demands,
+            old_net,
+            new_net,
             tol=float_tol,
             ignore_zero_demands=ignore_zero_demands,
         )
     )
+    changes.extend(_compare_status(old_net.initial_status, new_net.initial_status, tol=float_tol))
+    changes.extend(_compare_coordinates(old_net.coordinates, new_net.coordinates, tol=float_tol))
+    changes.extend(_compare_vertices(old_net.vertices, new_net.vertices, tol=float_tol))
 
-    # [STATUS]
-    old_status = {k: " ".join(v.upper().split()) for k, v in old_net.initial_status.items()}
-    new_status = {k: " ".join(v.upper().split()) for k, v in new_net.initial_status.items()}
-    for lid in sorted(set(new_status) - set(old_status)):
-        changes.append(ElementChange(category="status", element_id=lid, change_type="added"))
-    for lid in sorted(set(old_status) - set(new_status)):
-        changes.append(ElementChange(category="status", element_id=lid, change_type="removed"))
-    for lid in sorted(set(old_status) & set(new_status)):
-        if old_status[lid] != new_status[lid]:
-            changes.append(
-                ElementChange(
-                    category="status",
-                    element_id=lid,
-                    change_type="modified",
-                    fields=[FieldChange(field="status", old=old_status[lid], new=new_status[lid])],
-                )
+    old_title = [line.strip() for line in old_net.title if line.strip()]
+    new_title = [line.strip() for line in new_net.title if line.strip()]
+    if old_title != new_title:
+        changes.append(
+            ElementChange(
+                category="title",
+                element_id="TITLE",
+                change_type="modified",
+                fields=[FieldChange(field="lines", old=old_title, new=new_title)],
             )
+        )
 
-    # [OPTIONS], [TIMES], and unparsed sections
-    changes.extend(_compare_option_like("options", old_net.options.raw_lines, new_net.options.raw_lines))
-    changes.extend(_compare_option_like("times", old_net.times.raw_lines, new_net.times.raw_lines))
+    changes.extend(
+        _compare_keyed_section(
+            "options",
+            "OPTIONS",
+            _resolve_options_map(old_net.options.raw_lines),
+            _resolve_options_map(new_net.options.raw_lines),
+            tol=float_tol,
+        )
+    )
+    changes.extend(
+        _compare_keyed_section(
+            "times",
+            "TIMES",
+            _resolve_times_map(old_net.times.raw_lines),
+            _resolve_times_map(new_net.times.raw_lines),
+            tol=float_tol,
+        )
+    )
     changes.extend(_compare_unparsed(old_net.unparsed_sections, new_net.unparsed_sections))
 
     node_old = len(old_net.node_ids())
@@ -332,6 +686,16 @@ def diff_networks(
     dem_new = _total_base_demand(new_net)
     len_old = _total_pipe_length(old_net)
     len_new = _total_pipe_length(new_net)
+
+    flow_old = _flow_units_label(old_net)
+    flow_new = _flow_units_label(new_net)
+    length_old = unit_for("length", old_net.options.flow_units) if flow_old is not None else None
+    length_new = unit_for("length", new_net.options.flow_units) if flow_new is not None else None
+
+    demand_comparable = flow_old is not None and flow_new is not None and flow_old == flow_new
+    length_comparable = (
+        length_old is not None and length_new is not None and length_old == length_new
+    )
 
     return SemanticDiff(
         old_label=old_label,
@@ -347,13 +711,19 @@ def diff_networks(
         link_count_delta=link_new - link_old,
         total_base_demand_old=dem_old,
         total_base_demand_new=dem_new,
-        total_base_demand_delta=dem_new - dem_old,
+        total_base_demand_delta=(dem_new - dem_old) if demand_comparable else None,
         total_pipe_length_old=len_old,
         total_pipe_length_new=len_new,
-        total_pipe_length_delta=len_new - len_old,
-        flow_units_old=_flow_units_label(old_net),
-        flow_units_new=_flow_units_label(new_net),
-        is_equivalent=len(changes) == 0,
+        total_pipe_length_delta=(len_new - len_old) if length_comparable else None,
+        flow_units_old=flow_old,
+        flow_units_new=flow_new,
+        length_units_old=length_old,
+        length_units_new=length_new,
+        demand_units_comparable=demand_comparable,
+        length_units_comparable=length_comparable,
+        parse_errors_old=parse_errors_old,
+        parse_errors_new=parse_errors_new,
+        is_equivalent=(len(changes) == 0 and parse_errors_old == 0 and parse_errors_new == 0),
     )
 
 
@@ -365,17 +735,22 @@ def diff_texts(
     new_label: str = "<new>",
     float_tol: float = 1e-9,
     ignore_zero_demands: bool = False,
+    target: Literal["2.2", "2.3"] = "2.2",
 ) -> SemanticDiff:
-    """Parse two INP texts and compute their semantic diff."""
-    old_net = parse_inp(old_text).network
-    new_net = parse_inp(new_text).network
+    """Parse two INP texts under ``target`` and compute their semantic diff."""
+    old_res = parse_inp(old_text, target=target)
+    new_res = parse_inp(new_text, target=target)
+    parse_errors_old = sum(1 for i in old_res.issues if i.severity == "error")
+    parse_errors_new = sum(1 for i in new_res.issues if i.severity == "error")
     return diff_networks(
-        old_net,
-        new_net,
+        old_res.network,
+        new_res.network,
         old_label=old_label,
         new_label=new_label,
         float_tol=float_tol,
         ignore_zero_demands=ignore_zero_demands,
+        parse_errors_old=parse_errors_old,
+        parse_errors_new=parse_errors_new,
     )
 
 
@@ -386,6 +761,7 @@ def diff_files(
     float_tol: float = 1e-9,
     ignore_zero_demands: bool = False,
     declared_encoding: str | None = None,
+    target: Literal["2.2", "2.3"] = "2.2",
 ) -> SemanticDiff:
     """Read, decode, parse, and semantically diff two INP files."""
     p_old = Path(old_path)
@@ -399,4 +775,5 @@ def diff_files(
         new_label=str(p_new),
         float_tol=float_tol,
         ignore_zero_demands=ignore_zero_demands,
+        target=target,
     )

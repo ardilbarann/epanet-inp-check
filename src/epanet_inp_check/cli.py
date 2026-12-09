@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from collections.abc import Sequence
 
-from epanet_inp_check import __version__
+from epanet_inp_check._version import __version__
 from epanet_inp_check.checker import CheckReport, check_file
 from epanet_inp_check.diff import diff_files
 from epanet_inp_check.formatters import format_diff, format_report
-from epanet_inp_check.inp.encoding import UndecodableUploadError
+from epanet_inp_check.inp.encoding import UndecodableInputError
 
 _SUBCOMMANDS = frozenset({"check", "diff"})
 _TOP_LEVEL_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
@@ -58,6 +59,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("old_file", help="Path to the baseline .inp file")
     p_diff.add_argument("new_file", help="Path to the updated .inp file")
     p_diff.add_argument("--lang", choices=("en", "tr"), default="en", help="Output language")
+    p_diff.add_argument(
+        "--target", choices=("2.2", "2.3"), default="2.2", help="Target EPANET version"
+    )
     p_diff.add_argument(
         "--format",
         dest="fmt",
@@ -117,7 +121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         declared_encoding=ns.encoding,
                     )
                 )
-            except (OSError, UndecodableUploadError) as exc:
+            except (OSError, UndecodableInputError) as exc:
                 print(f"inpcheck: error reading '{file_arg}': {exc}", file=sys.stderr)
                 return 2
 
@@ -127,6 +131,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_report(payload, fmt=ns.fmt, lang=ns.lang, tool_version=__version__))
         return 1 if any(r.has_failures(ns.fail_on) for r in reports) else 0
 
+    if not math.isfinite(ns.float_tol) or ns.float_tol < 0:
+        print(
+            f"inpcheck: --float-tol must be a finite non-negative number (got {ns.float_tol!r})",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         result = diff_files(
             ns.old_file,
@@ -134,8 +145,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             float_tol=ns.float_tol,
             ignore_zero_demands=ns.ignore_zero_demands,
             declared_encoding=ns.encoding,
+            target=ns.target,
         )
-    except (OSError, UndecodableUploadError) as exc:
+    except (OSError, UndecodableInputError, ValueError) as exc:
         print(f"inpcheck: error reading diff inputs: {exc}", file=sys.stderr)
         return 2
 

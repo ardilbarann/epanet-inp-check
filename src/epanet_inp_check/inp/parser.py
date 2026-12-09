@@ -14,6 +14,7 @@ to split lines differently from EPANET.
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from epanet_inp_check.epanet_dialect import (
 from epanet_inp_check.epanet_tokens import (
     FLOW_UNIT_SI_ALIAS,
     epanet_option_tokens,
+    is_known_section,
 )
 from epanet_inp_check.model.network import (
     Curve,
@@ -67,13 +69,14 @@ from epanet_inp_check.units import (
     resolve,
 )
 
-PARSER_VERSION = "4"
+PARSER_VERSION = "5"
 
 _EMBEDDED_BREAK_CHARS: tuple[tuple[str, str], ...] = (
     ("\r", "CR (\\r)"),
     ("\x0b", "VT (\\x0b)"),
     ("\x0c", "FF (\\x0c)"),
 )
+_COMMA_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+,\d+|,\d+)(?:[eE][+-]?\d+)?$")
 
 
 def _split_lf_lines(text: str) -> list[str]:
@@ -155,7 +158,17 @@ class NonFiniteToken(ValueError):
         self.token = token
 
 
+class CommaDecimalToken(ValueError):
+    """A numeric token formatted with a locale comma decimal separator (e.g. ``1,5``)."""
+
+    def __init__(self, token: str) -> None:
+        super().__init__(f"locale comma decimal: {token!r}")
+        self.token = token
+
+
 def _number(token: str) -> float:
+    if _COMMA_DECIMAL_RE.fullmatch(token):
+        raise CommaDecimalToken(token)
     value = float(token)
     if not math.isfinite(value):
         raise NonFiniteToken(token)
@@ -184,7 +197,10 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
     time_line_numbers: list[int] = []
     section_header_lines: dict[str, int] = {}
     section_lines: dict[str, list[tuple[int, str]]] = {}
+    seen_nodes: dict[str, tuple[str, int]] = {}
+    seen_links: dict[str, tuple[str, int]] = {}
     section = ""
+    in_malformed_section = False
 
     def issue(
         line_no: int,
@@ -194,12 +210,13 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
         severity: Literal["error", "warning", "info"] = "error",
         code: str | None = None,
         details: dict[str, Any] | None = None,
+        section_override: str | None = None,
     ) -> None:
         resolved_code = code or ("W_PARSE_WARNING" if severity == "warning" else "E_PARSE_ERROR")
         issues.append(
             ParseIssue(
                 line_no=line_no,
-                section=section,
+                section=section if section_override is None else section_override,
                 message_en=msg_en,
                 message_tr=msg_tr,
                 raw=raw,
@@ -227,26 +244,74 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
         else:
             unlisted_readings[reading.code] += 1
 
-    def check_dup(
-        line_no: int, kind: str, ident: str, table: dict[str, Any], raw: str
+    def check_namespace_dup(
+        line_no: int,
+        namespace: str,
+        kind: str,
+        ident: str,
+        seen: dict[str, tuple[str, int]],
+        raw: str,
     ) -> bool:
-        if ident in table:
+        if ident not in seen:
+            return False
+        prev_kind, prev_line = seen[ident]
+        if prev_kind == kind:
             issue(
                 line_no,
-                f"duplicate {kind} ID '{ident}' — first definition kept",
-                f"'{ident}' kimlikli {_TR_KIND[kind]} yinelenmiş — ilk tanım korundu",
+                f"duplicate {kind} ID '{ident}' (first defined on line {prev_line}) — "
+                f"first definition kept",
+                f"'{ident}' kimlikli {_TR_KIND[kind]} yinelenmiş (ilk tanım satır "
+                f"{prev_line}) — ilk tanım korundu",
                 raw,
                 code="E_DUPLICATE_ID",
-                details={"element_id": ident, "kind": kind},
+                details={
+                    "element_id": ident,
+                    "kind": kind,
+                    "first_kind": prev_kind,
+                    "first_line_no": prev_line,
+                },
             )
-            return True
-        return False
+        else:
+            ns_tr = "düğüm" if namespace == "node" else "hat"
+            issue(
+                line_no,
+                f"duplicate {namespace} ID '{ident}': already defined as {prev_kind} on "
+                f"line {prev_line}, cannot redefine as {kind} (EPANET Error 215)",
+                f"yinelenen {ns_tr} kimliği '{ident}': satır {prev_line}'de "
+                f"{_TR_KIND[prev_kind]} olarak tanımlı, {_TR_KIND[kind]} olarak yeniden "
+                f"tanımlanamaz (EPANET Error 215)",
+                raw,
+                code="E_DUPLICATE_ID",
+                details={
+                    "element_id": ident,
+                    "kind": kind,
+                    "first_kind": prev_kind,
+                    "first_line_no": prev_line,
+                    "cross_type": True,
+                },
+            )
+        return True
 
     ended = False
     for line_no, raw_line in enumerate(_split_lf_lines(text), start=1):
         if ended:
             net.trailing_lines.append(raw_line.rstrip())
             continue
+
+        # Detect NUL bytes (binary/corrupted input — EPANET truncates lines at NUL).
+        if "\x00" in raw_line:
+            issue(
+                line_no,
+                "line contains NUL byte (\\x00) — binary or corrupted input; EPANET "
+                "terminates the line at the first NUL byte",
+                "satır NUL baytı (\\x00) içeriyor — ikili veya bozuk girdi; EPANET "
+                "satırı ilk NUL baytında sonlandırır",
+                raw_line,
+                severity="error",
+                code="E_BINARY_NUL_BYTE",
+            )
+            if not section:
+                continue
 
         # Detect embedded CR / VT / FF before LF, where Python splitlines()
         # diverges from EPANET's LF-only fgets() line splitting.
@@ -265,7 +330,8 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                 details={"characters": embedded},
             )
 
-        line = raw_line.lstrip("\ufeff")
+        # Strip UTF-8 BOM only at byte 0 of line 1, never mid-file.
+        line = raw_line[1:] if (line_no == 1 and raw_line.startswith("\ufeff")) else raw_line
         # Strip comments first so `; comment\rUnits LPS` stays commented out like in EPANET.
         before_comment = line.split(";", 1)[0]
         # EPANET treats embedded CR as an in-line separator (SEPSTR = " \t\n\r"),
@@ -298,15 +364,53 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
             continue
 
         if data.startswith("["):
-            section = epanet_section_name(data) or ""
-            if section == END_SECTION:
+            sec = epanet_section_name(data)
+            if not sec:
+                issue(
+                    line_no,
+                    f"malformed section header '{shown_text(data)}' — missing closing ']' "
+                    f"or empty section name",
+                    f"hatalı bölüm başlığı '{shown_text(data)}' — kapanış ']' eksik veya "
+                    f"bölüm adı boş",
+                    raw_line,
+                    severity="error",
+                    code="E_PARSE_ERROR",
+                )
+                section = ""
+                in_malformed_section = True
+                continue
+            in_malformed_section = False
+            if sec == END_SECTION:
                 section_header_lines.setdefault(END_SECTION, line_no)
                 section, ended = "", True
-            elif section:
-                section_header_lines.setdefault(section, line_no)
+                continue
+            section = sec
+            section_header_lines.setdefault(sec, line_no)
+            if sec != "LEAKAGE" and not is_known_section(sec):
+                issue(
+                    line_no,
+                    f"unknown section header '[{shown_text(sec)}]' — EPANET rejects this "
+                    f"file (Error 200)",
+                    f"bilinmeyen bölüm başlığı '[{shown_text(sec)}]' — EPANET bu dosyayı "
+                    f"reddeder (Error 200)",
+                    raw_line,
+                    severity="error",
+                    code="E_UNKNOWN_SECTION",
+                    details={"section_name": sec},
+                    section_override=sec,
+                )
             continue
 
         if not section:
+            if not in_malformed_section:
+                issue(
+                    line_no,
+                    f"unexpected content '{shown_text(data)}' before the first [SECTION] header",
+                    f"ilk [BÖLÜM] başlığından önce beklenmeyen içerik '{shown_text(data)}'",
+                    raw_line,
+                    severity="error",
+                    code="E_PARSE_ERROR",
+                )
             continue
 
         section_lines.setdefault(section, []).append((line_no, raw_line))
@@ -365,6 +469,7 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                         f"{body_en} — EPANET rejects this file",
                         f"{body_tr} — EPANET bu dosyayı reddeder",
                         raw_line,
+                        details={"reason": "pressure_unit_invalid", "declared_token": rejected},
                     )
             elif len(up) >= 2 and option == OPTION_HEADLOSS:
                 if canonical("headloss_formula", up[1]) is None:
@@ -388,7 +493,7 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
         try:
             if section == "JUNCTIONS":
                 ident = tokens[0]
-                if check_dup(line_no, "junction", ident, net.junctions, raw_line):
+                if check_namespace_dup(line_no, "node", "junction", ident, seen_nodes, raw_line):
                     continue
                 net.junctions[ident] = Junction(
                     id=ident,
@@ -396,26 +501,41 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                     base_demand=_number(tokens[2]) if len(tokens) > 2 else None,
                     demand_pattern=tokens[3] if len(tokens) > 3 else None,
                 )
+                seen_nodes[ident] = ("junction", line_no)
                 element_lines.setdefault(("node", ident), (line_no, "JUNCTIONS"))
             elif section == "RESERVOIRS":
                 ident = tokens[0]
-                if check_dup(line_no, "reservoir", ident, net.reservoirs, raw_line):
+                if check_namespace_dup(line_no, "node", "reservoir", ident, seen_nodes, raw_line):
                     continue
                 net.reservoirs[ident] = Reservoir(
                     id=ident,
                     head=_number(tokens[1]),
                     head_pattern=tokens[2] if len(tokens) > 2 else None,
                 )
+                seen_nodes[ident] = ("reservoir", line_no)
                 element_lines.setdefault(("node", ident), (line_no, "RESERVOIRS"))
             elif section == "TANKS":
                 ident = tokens[0]
-                if check_dup(line_no, "tank", ident, net.tanks, raw_line):
+                if check_namespace_dup(line_no, "node", "tank", ident, seen_nodes, raw_line):
                     continue
                 elev, init_l, min_l, max_l, diam, min_v = _floats(tokens[1:], 6)
                 vol_curve = tokens[7] if len(tokens) > 7 and tokens[7] != "*" else None
-                overflow = (
-                    len(tokens) > 8 and canonical("tank_overflow", tokens[8]) == TANK_OVERFLOW_YES
-                )
+                overflow = False
+                if len(tokens) > 8:
+                    ov_canonical = canonical("tank_overflow", tokens[8])
+                    if ov_canonical is None:
+                        issue(
+                            line_no,
+                            f"unknown tank overflow flag '{tokens[8]}' — expected YES or NO; "
+                            f"EPANET rejects this file",
+                            f"bilinmeyen depo taşma bayrağı '{tokens[8]}' — YES veya NO "
+                            f"beklenir; EPANET bu dosyayı reddeder",
+                            raw_line,
+                            severity="error",
+                            code="E_PARSE_ERROR",
+                        )
+                    else:
+                        overflow = ov_canonical == TANK_OVERFLOW_YES
                 net.tanks[ident] = Tank(
                     id=ident,
                     elevation=elev,
@@ -427,10 +547,11 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                     volume_curve=vol_curve,
                     overflow=overflow,
                 )
+                seen_nodes[ident] = ("tank", line_no)
                 element_lines.setdefault(("node", ident), (line_no, "TANKS"))
             elif section == "PIPES":
                 ident = tokens[0]
-                if check_dup(line_no, "pipe", ident, net.pipes, raw_line):
+                if check_namespace_dup(line_no, "link", "pipe", ident, seen_links, raw_line):
                     continue
                 length, diam, rough = _floats(tokens[3:], 3)
                 minor = _number(tokens[6]) if len(tokens) > 6 else 0.0
@@ -440,12 +561,12 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                     issue(
                         line_no,
                         f"unknown pipe status '{declared_status.upper()}' — EPANET "
-                        f"rejects this file; assuming OPEN",
+                        f"rejects this file (Error 200)",
                         f"bilinmeyen boru durumu '{declared_status.upper()}' — EPANET "
-                        f"bu dosyayı reddeder; OPEN olarak varsayıldı",
+                        f"bu dosyayı reddeder (Error 200)",
                         raw_line,
-                        severity="warning",
-                        code="W_UNKNOWN_PIPE_STATUS",
+                        severity="error",
+                        code="E_UNKNOWN_PIPE_STATUS",
                     )
                     status = LINK_STATUS_OPEN
                 net.pipes[ident] = Pipe(
@@ -458,10 +579,11 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                     minor_loss=minor,
                     initial_status=status,
                 )
+                seen_links[ident] = ("pipe", line_no)
                 element_lines.setdefault(("link", ident), (line_no, "PIPES"))
             elif section == "PUMPS":
                 ident = tokens[0]
-                if check_dup(line_no, "pump", ident, net.pumps, raw_line):
+                if check_namespace_dup(line_no, "link", "pump", ident, seen_links, raw_line):
                     continue
                 pump = Pump(id=ident, start_node=tokens[1], end_node=tokens[2])
                 i = 3
@@ -486,21 +608,28 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                         pump.speed_pattern = val
                     i += 2
                 net.pumps[ident] = pump
+                seen_links[ident] = ("pump", line_no)
                 element_lines.setdefault(("link", ident), (line_no, "PUMPS"))
             elif section == "VALVES":
                 ident = tokens[0]
-                if check_dup(line_no, "valve", ident, net.valves, raw_line):
+                if check_namespace_dup(line_no, "link", "valve", ident, seen_links, raw_line):
                     continue
                 vtype = canonical("valve_type", tokens[4])
                 if vtype is None:
                     if target == "2.3" and tokens[4].upper().startswith("PCV"):
                         vtype = "PCV"
                     else:
+                        reason = (
+                            "unknown_valve_pcv"
+                            if tokens[4].upper().startswith("PCV")
+                            else "unknown_valve_type"
+                        )
                         issue(
                             line_no,
                             f"unknown valve type '{tokens[4].upper()}'",
                             f"bilinmeyen vana tipi '{tokens[4].upper()}'",
                             raw_line,
+                            details={"reason": reason},
                         )
                         continue
                 valve_curve = tokens[7] if len(tokens) > 7 and tokens[7] != "*" else None
@@ -514,6 +643,7 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                     minor_loss=_number(tokens[6]) if len(tokens) > 6 else 0.0,
                     valve_curve=valve_curve,
                 )
+                seen_links[ident] = ("valve", line_no)
                 element_lines.setdefault(("link", ident), (line_no, "VALVES"))
             elif section == "DEMANDS":
                 net.demands.append(
@@ -552,6 +682,15 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
             elif section == "VERTICES":
                 vertex = (_number(tokens[1]), _number(tokens[2]))
                 net.vertices.setdefault(tokens[0], []).append(vertex)
+        except CommaDecimalToken as exc:
+            shown = exc.token if len(exc.token) <= 40 else exc.token[:39] + "…"
+            issue(
+                line_no,
+                f"malformed line: '{shown}' uses a comma decimal separator instead of '.'",
+                f"hatalı satır: '{shown}' değeri '.' yerine virgüllü ondalık ayırıcı kullanıyor",
+                raw_line,
+                details={"reason": "comma_decimal", "token": exc.token},
+            )
         except NonFiniteToken as exc:
             shown = exc.token if len(exc.token) <= 40 else exc.token[:39] + "…"
             issue(
@@ -567,6 +706,21 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                 f"hatalı satır: {exc}",
                 raw_line,
             )
+
+    if not section_header_lines and not any(
+        i.code
+        in ("E_BINARY_NUL_BYTE", "E_PARSE_ERROR", "E_QUOTED_SECTION_HEADER", "E_UNKNOWN_SECTION")
+        for i in issues
+    ):
+        issue(
+            1,
+            "file contains no EPANET [SECTION] headers",
+            "dosyada hiç EPANET [BÖLÜM] başlığı yok",
+            "",
+            severity="error",
+            code="E_NO_SECTIONS",
+            section_override="",
+        )
 
     refresh_options_typed_fields(net.options)
 

@@ -9,6 +9,7 @@ machine-readable ``details``.
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from collections import defaultdict
 from typing import Any, Literal
@@ -27,7 +28,14 @@ from epanet_inp_check.epanet_dialect import (
 )
 from epanet_inp_check.epanet_limits import IDENTIFIER_MAX_BYTES, PATTERN_CURVE_ID_MAX_BYTES
 from epanet_inp_check.epanet_text import describe, unwritable_text
-from epanet_inp_check.model.network import Network
+from epanet_inp_check.epanet_tokens import (
+    LINK_STATUS_CLOSED,
+    LINK_STATUS_OPEN,
+    VALVE_TYPE_GPV,
+    canonical,
+    keyword_of,
+)
+from epanet_inp_check.model.network import Network, _epanet_split
 from epanet_inp_check.units import (
     HEADLOSS_CHEZY_MANNING,
     HEADLOSS_DARCY_WEISBACH,
@@ -48,6 +56,8 @@ PIPE_MIN_COORDINATE_DISTANCE = 1e-6
 ELEVATION_OUTLIER_IQR_MULTIPLIER = 3.0
 ELEVATION_OUTLIER_MIN_BAND = 15.0
 ELEVATION_OUTLIER_MIN_NODES = 5
+
+_COMMA_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+,\d+|,\d+)(?:[eE][+-]?\d+)?$")
 
 # Typical pipe roughness bands per EPANET headloss formula.
 _ROUGHNESS_BANDS: dict[str, tuple[float, float, str, str]] = {
@@ -96,6 +106,13 @@ def _adjacency(net: Network) -> dict[str, list[tuple[str, str]]]:
 def _quartiles(values: list[float]) -> tuple[float, float]:
     q1, _, q3 = statistics.quantiles(values, n=4, method="inclusive")
     return q1, q3
+
+
+def _is_finite_float(token: str) -> bool:
+    try:
+        return math.isfinite(float(token))
+    except ValueError:
+        return False
 
 
 DIALECT_FINDING_CODES = ("E_INP_DIALECT", "W_INP_DIALECT")
@@ -169,6 +186,7 @@ def validate_network(
     findings: list[Finding] = []
     add = findings.append
     node_ids = set(net.node_ids())
+    link_ids = set(net.link_ids())
     flow_units_source = net.options.flow_units_source
     units_established = flow_units_source is not FlowUnitsSource.UNRECOGNISED
 
@@ -293,18 +311,28 @@ def validate_network(
                 )
             )
 
-    # --- Referenced patterns and curves ---------------------------------------
-    def check_pattern(ref: str | None, owner_type: str, owner_id: str) -> None:
+    # --- Referenced patterns, curves, [DEMANDS] nodes, and [STATUS] links -----
+    def check_pattern(
+        ref: str | None,
+        owner_type: str,
+        owner_id: str,
+        *,
+        source_section: str | None = None,
+    ) -> None:
         if ref and ref not in net.patterns:
+            details: dict[str, Any] = {"pattern": ref}
+            if source_section is not None:
+                details["source_section"] = source_section
             add(
                 Finding(
                     code="E_PATTERN_MISSING",
                     severity="error",
+                    section=source_section,
                     message_en=f"{owner_type} '{owner_id}' references missing pattern '{ref}'",
                     message_tr=f"'{owner_id}' elemanı tanımsız '{ref}' desenine başvuruyor",
                     element_type=owner_type,
                     element_id=owner_id,
-                    details={"pattern": ref},
+                    details=details,
                 )
             )
 
@@ -320,7 +348,97 @@ def validate_network(
     for d in net.demands:
         if d.junction_id in _multiplier_ids:
             continue
-        check_pattern(d.pattern, "node", d.junction_id)
+        if d.junction_id not in net.junctions:
+            add(
+                Finding(
+                    code="E_DEMAND_NODE_MISSING",
+                    severity="error",
+                    section="DEMANDS",
+                    element_type="node",
+                    element_id=d.junction_id,
+                    message_en=(
+                        f"[DEMANDS] references missing junction '{d.junction_id}' — "
+                        f"EPANET rejects unknown nodes (Error 203)"
+                    ),
+                    message_tr=(
+                        f"[DEMANDS] bölümü tanımsız '{d.junction_id}' düğümüne başvuruyor — "
+                        f"EPANET tanımsız düğümleri reddeder (Error 203)"
+                    ),
+                    details={"junction_id": d.junction_id},
+                )
+            )
+        check_pattern(d.pattern, "node", d.junction_id, source_section="DEMANDS")
+
+    for link_id, entry in net.initial_status.items():
+        parts = _epanet_split(entry)
+        if not parts:
+            add(
+                Finding(
+                    code="E_STATUS_VALUE_INVALID",
+                    severity="error",
+                    section="STATUS",
+                    element_type="link",
+                    element_id=link_id,
+                    message_en=(
+                        f"[STATUS] entry for link '{link_id}' has no status or setting value — "
+                        f"EPANET rejects this file (Error 201)"
+                    ),
+                    message_tr=(
+                        f"'{link_id}' hattı için [STATUS] satırında durum veya ayar değeri yok — "
+                        f"EPANET bu dosyayı reddeder (Error 201)"
+                    ),
+                    details={"link_id": link_id, "value": ""},
+                )
+            )
+            continue
+        # Only single-link entries resolve a link ID directly; multi-token entries
+        # are lexical ID ranges (`link1 link2 CLOSED`).
+        if len(parts) == 1 and link_id not in link_ids:
+            add(
+                Finding(
+                    code="E_STATUS_LINK_MISSING",
+                    severity="error",
+                    section="STATUS",
+                    element_type="link",
+                    element_id=link_id,
+                    message_en=(
+                        f"[STATUS] references missing link '{link_id}' — "
+                        f"EPANET rejects unknown links (Error 204)"
+                    ),
+                    message_tr=(
+                        f"[STATUS] bölümü tanımsız '{link_id}' hattına başvuruyor — "
+                        f"EPANET tanımsız hatları reddeder (Error 204)"
+                    ),
+                    details={"link_id": link_id},
+                )
+            )
+        val_tok = parts[-1]
+        status_kw = canonical("link_status", val_tok)
+        if status_kw not in (LINK_STATUS_OPEN, LINK_STATUS_CLOSED) and not _is_finite_float(
+            val_tok
+        ):
+            reason = (
+                "comma_decimal" if _COMMA_DECIMAL_RE.fullmatch(val_tok) else "invalid_status_value"
+            )
+            add(
+                Finding(
+                    code="E_STATUS_VALUE_INVALID",
+                    severity="error",
+                    section="STATUS",
+                    element_type="link",
+                    element_id=link_id,
+                    message_en=(
+                        f"[STATUS] value '{val_tok}' for link '{link_id}' is neither OPEN, "
+                        f"CLOSED, nor a finite numeric setting — EPANET rejects this file"
+                    ),
+                    message_tr=(
+                        f"'{link_id}' hattı için [STATUS] değeri '{val_tok}' ne OPEN, ne CLOSED "
+                        f"ne de sonlu bir sayısal ayar — EPANET bu dosyayı reddeder"
+                    ),
+                    details={"link_id": link_id, "value": val_tok, "reason": reason},
+                )
+            )
+
     for pump in net.pumps.values():
         check_pattern(pump.speed_pattern, "link", pump.id)
         if pump.head_curve and pump.head_curve not in net.curves:
@@ -353,6 +471,24 @@ def validate_network(
                 )
             )
     for v in net.valves.values():
+        if keyword_of("valve_type", v.valve_type.upper()) == VALVE_TYPE_GPV and (
+            v.setting not in net.curves
+        ):
+            add(
+                Finding(
+                    code="E_CURVE_MISSING",
+                    severity="error",
+                    message_en=(
+                        f"GPV valve '{v.id}' references missing headloss curve '{v.setting}'"
+                    ),
+                    message_tr=(
+                        f"'{v.id}' GPV vanası tanımsız '{v.setting}' yük kaybı eğrisine başvuruyor"
+                    ),
+                    element_type="link",
+                    element_id=v.id,
+                    details={"curve": v.setting},
+                )
+            )
         if v.valve_curve and v.valve_curve not in net.curves:
             add(
                 Finding(
@@ -731,6 +867,7 @@ def validate_network(
                 Finding(
                     code="W_DUPLICATE_COORDINATES",
                     severity="warning",
+                    section="COORDINATES",
                     message_en=(
                         f"nodes '{seen_xy[xy]}' and '{node_id}' share the exact same "
                         f"coordinates — possible unsnapped/duplicate node"
