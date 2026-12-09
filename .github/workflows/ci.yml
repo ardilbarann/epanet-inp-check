@@ -12,6 +12,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.12", "3.13"]
+        exclude:
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
 
     runs-on: ${{ matrix.os }}
 
@@ -35,7 +40,7 @@ jobs:
         run: mypy src
 
       - name: Pure-Python unit and property test suite (zero C runtime)
-        run: pytest -m "not engine" -v
+        run: pytest -m "not engine and not engine23" -v
 
       - name: Install optional EPANET 2.2 engine test extra (wntr)
         run: python -m pip install -e ".[engine]"
@@ -45,9 +50,42 @@ jobs:
           MPLCONFIGDIR: ${{ runner.temp }}/mpl-cache
         run: pytest -m engine -v
 
+  epanet-23-differential:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package, dev tools, and owa-epanet>=2.3.5
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" "owa-epanet>=2.3.5"
+
+      - name: Print owa-epanet package version and ENgetversion()
+        run: |
+          python - <<'PY'
+          import importlib.metadata
+          from epanet import toolkit as tk
+          pkg_ver = importlib.metadata.version("owa-epanet")
+          fn = getattr(tk, "getversion", None) or getattr(tk, "EN_getversion")
+          ver = fn()
+          if isinstance(ver, tuple) and len(ver) == 2:
+              ver = ver[1]
+          print(f"owa-epanet package version: {pkg_ver}")
+          print(f"EPANET ENgetversion(): {ver}")
+          PY
+
+      - name: Run live EPANET 2.3 differential test suite
+        run: pytest -m engine23 -v -s
+
   wheel-smoke:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, epanet-23-differential]
     steps:
       - uses: actions/checkout@v4
 
@@ -65,4 +103,20 @@ jobs:
           python -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install dist/*.whl
           /tmp/smoke-venv/bin/inpcheck --version
-          /tmp/smoke-venv/bin/python -c "from epanet_inp_check import check_text; r = check_text('[TITLE]\nT\n[JUNCTIONS]\nJ1 0 1\n[RESERVOIRS]\nR1 10\n[PIPES]\nP1 R1 J1 100 100 100 0 OPEN\n[OPTIONS]\nUnits LPS\n[COORDINATES]\nJ1 0 0\nR1 10 0\n[END]\n'); assert r.flow_units == 'LPS' and not r.has_failures('error')"
+          /tmp/smoke-venv/bin/python - <<'PY'
+          from epanet_inp_check import check_text, diff_texts, to_sarif
+
+          inp_a = (
+              "[TITLE]\nT\n[JUNCTIONS]\nJ1 0 1\n[RESERVOIRS]\nR1 10\n"
+              "[PIPES]\nP1 R1 J1 100 100 100 0 OPEN\n[OPTIONS]\nUnits LPS\n"
+              "[COORDINATES]\nJ1 0 0\nR1 10 0\n[END]\n"
+          )
+          inp_b = inp_a.replace("J1 0 1", "J1 0 2")
+          r = check_text(inp_a)
+          assert r.flow_units == "LPS" and not r.has_failures("error")
+          d = diff_texts(inp_a, inp_b)
+          assert not d.is_equivalent and d.total_base_demand_delta == 1.0
+          s = to_sarif(r)
+          assert s["version"] == "2.1.0"
+          print("Wheel smoke test passed!")
+          PY

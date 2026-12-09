@@ -83,4 +83,5 @@ mypy_path = "src"
 testpaths = ["tests"]
 markers = [
     "engine: differential tests executed against a live EPANET 2.2 library via wntr",
+    "engine23: differential tests executed against a live EPANET 2.3 library via owa-epanet",
 ]

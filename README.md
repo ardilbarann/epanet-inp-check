@@ -90,7 +90,7 @@ All EPANET 2.2 token, quoting, line-break, and silent-acceptance behaviours enco
 | 2.3-only syntax (`[LEAKAGE]`, `PCV`, `DISABLED` controls, `EMITTER BACKFLOW YES`, `PRESSURE BAR`/`FEET`) | Rejected by EPANET 2.2.0 (`rc=200`) | `E_COMPAT_23_FEATURE` (under `--target 2.2`) |
 | Non-positive pipe roughness (`0`, `-5`) | Accepted at `EN_open` in EPANET 2.2.0 (`rc=0`) | `W_ROUGHNESS_RANGE` (`2.2`) / `E_COMPAT_23_NONPOSITIVE_ROUGHNESS` (`2.3`) |
 
-> **Honest status of EPANET 2.3 checks:** Target `--target 2.3` migration rules (`W_COMPAT_23_DEPRECATED`, `E_COMPAT_23_NONPOSITIVE_ROUGHNESS`, `E_COMPAT_23_COMMA_DECIMAL`, `E_SELF_LOOP`) and acceptance of 2.3 syntax (`[LEAKAGE]`, `PCV`, `EMITTER BACKFLOW`, `PRESSURE BAR`/`FEET`, `DISABLED`) are **static rules derived from the documented EPANET 2.3 specification**; the bundled CI differential suite executes against EPANET 2.2.0 (`EN_getversion == 20200`) and does not run an EPANET 2.3 runtime binary.
+> **Honest status of EPANET 2.3 checks:** Target `--target 2.3` migration rules (`W_COMPAT_23_DEPRECATED`, `E_COMPAT_23_NONPOSITIVE_ROUGHNESS`, `E_COMPAT_23_COMMA_DECIMAL`, `E_SELF_LOOP`) and acceptance of 2.3 syntax (`[LEAKAGE]`, `PCV`, `EMITTER BACKFLOW`, `PRESSURE BAR`/`FEET`, `DISABLED`) are verified live in the `epanet-23-differential` Ubuntu GitHub Actions job (`tests/test_engine_epanet23.py` against `owa-epanet>=2.3.5`). Because `owa-epanet` does not currently publish macOS ARM64 Python 3.12 wheels, `tests/test_engine_epanet23.py` skips cleanly locally on macOS ARM64 and runs live in Ubuntu CI.
 
 ---
 
@@ -131,6 +131,12 @@ jobs:
 - **[epanet-js (Network Review)](https://epanetjs.com/)** — browser-based hydraulic modeller with interactive topology and data review checks.
 - **[QGISRed](https://qgisred.upv.es/)** — QGIS plugin for building, editing, and validating EPANET networks in GIS.
 - **[Vitens/epanet-rs](https://github.com/Vitens/epanet-rs)** — Rust bindings and tooling for EPANET.
+
+---
+
+## Citation
+
+If you use `epanet-inp-check` in research, teaching, or engineering workflows, please cite it using [CITATION.cff](CITATION.cff) (or GitHub's "Cite this repository" panel).
 
 ---
 

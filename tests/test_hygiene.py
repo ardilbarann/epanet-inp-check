@@ -36,6 +36,7 @@ def _iter_public_docs() -> list[Path]:
         REPO_ROOT / "README.md",
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "THIRD_PARTY_NOTICES.md",
+        REPO_ROOT / "CITATION.cff",
         REPO_ROOT / "LICENSE",
         REPO_ROOT / "pyproject.toml",
     ]

@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use epanet-inp-check in your research or engineering workflows, please cite it using this metadata."
+title: "epanet-inp-check"
+abstract: "Standalone, pure-Python static linter, EPANET 2.2/2.3 compatibility checker, and semantic .inp diff tool with bilingual (English/Turkish) diagnostics and SARIF 2.1.0 output."
+type: software
+version: "0.1.0"
+date-released: "2026-12-09"
+license: MIT
+repository-code: "https://github.com/ardilbarann/epanet-inp-check"
+url: "https://github.com/ardilbarann/epanet-inp-check"
+authors:
+  - given-names: "Ardıl"
+    family-names: "Baran"
+    affiliation: "Istanbul Technical University (ITU)"
+keywords:
+  - EPANET
+  - water-distribution-networks
+  - hydraulics
+  - linter
+  - static-analysis
+  - SARIF
