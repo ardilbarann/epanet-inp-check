@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -90,7 +90,7 @@ def _to_sarif_uri(filename: str) -> str:
     if _WINDOWS_DRIVE_RE.match(normalized):
         return "file:///" + quote(normalized, safe="/:")
     if normalized.startswith("/"):
-        return Path(normalized).as_uri()
+        return PurePosixPath(normalized).as_uri()
     return quote(normalized, safe="/-._~")
 
 

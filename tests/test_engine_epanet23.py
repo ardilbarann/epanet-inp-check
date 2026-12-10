@@ -94,6 +94,8 @@ def _run_epanet_23(raw_bytes: bytes, tmp_path: Path, *, solve: bool = False) -> 
             _fn("close")(ph)
         with contextlib.suppress(Exception):
             _fn("deleteproject")(ph)
+        if result.get("rc", 0) != 0 and rpt_path.exists():
+            result["rpt"] = rpt_path.read_text(encoding="latin-1", errors="replace").strip()
 
 
 def test_epanet_23_version_at_least_20300() -> None:
