@@ -471,14 +471,17 @@ def parse_inp(text: str, *, target: Literal["2.2", "2.3"] = "2.2") -> ParseResul
                         raw_line,
                         details={"reason": "pressure_unit_invalid", "declared_token": rejected},
                     )
-            elif len(up) >= 2 and option == OPTION_HEADLOSS:
-                if canonical("headloss_formula", up[1]) is None:
-                    issue(
-                        line_no,
-                        f"unknown headloss formula '{up[1]}'",
-                        f"bilinmeyen yük kaybı formülü '{up[1]}'",
-                        raw_line,
-                    )
+            elif (
+                len(up) >= 2
+                and option == OPTION_HEADLOSS
+                and canonical("headloss_formula", up[1]) is None
+            ):
+                issue(
+                    line_no,
+                    f"unknown headloss formula '{up[1]}'",
+                    f"bilinmeyen yük kaybı formülü '{up[1]}'",
+                    raw_line,
+                )
             if len(issues) == issues_before:
                 note_reading(line_no, raw_line, read_option_line, data)
             continue
