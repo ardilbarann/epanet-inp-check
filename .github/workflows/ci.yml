@@ -69,8 +69,7 @@ jobs:
       - name: Print owa-epanet package version and ENgetversion()
         run: |
           python - <<'PY'
-          import importlib.metadata, tempfile
-          from pathlib import Path
+          import importlib.metadata
           from epanet import toolkit as tk
           pkg_ver = importlib.metadata.version("owa-epanet")
           fn = getattr(tk, "getversion", None) or getattr(tk, "EN_getversion")
@@ -79,30 +78,6 @@ jobs:
               ver = ver[1]
           print(f"owa-epanet package version: {pkg_ver}")
           print(f"EPANET ENgetversion(): {ver}")
-          backflow_consts = [k for k in dir(tk) if "BACK" in k.upper() or "EMIT" in k.upper()]
-          print(f"Emitter/Backflow constants: {backflow_consts}")
-          with tempfile.TemporaryDirectory() as td:
-              p = Path(td)
-              inp = p / "m.inp"
-              out = p / "saved.inp"
-              inp.write_text("[TITLE]\nT\n[JUNCTIONS]\nJ1 0 1\n[RESERVOIRS]\nR1 10\n[PIPES]\nP1 R1 J1 100 100 100 0 OPEN\n[OPTIONS]\nUnits LPS\n[END]\n")
-              ph = tk.createproject()
-              tk.open(ph, str(inp), str(p / "m.rpt"), str(p / "m.out"))
-              opt_code = getattr(tk, "EMITBACKFLOW", None) or getattr(tk, "EN_EMITBACKFLOW", None)
-              if opt_code is not None:
-                  tk.setoption(ph, opt_code, 0)
-              tk.saveinpfile(ph, str(out))
-              tk.close(ph)
-              tk.deleteproject(ph)
-              text = out.read_text(errors="replace")
-              in_opt = False
-              for line in text.splitlines():
-                  if line.strip().upper().startswith("[OPTIONS]"):
-                      in_opt = True
-                  elif line.strip().startswith("["):
-                      in_opt = False
-                  if in_opt:
-                      print("SAVED:", line)
           PY
 
       - name: Run live EPANET 2.3 differential test suite

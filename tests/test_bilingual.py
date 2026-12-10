@@ -29,7 +29,7 @@ def test_all_corpus_findings_have_distinct_nonempty_en_and_tr() -> None:
                 " Quality Trace\n"
                 " FLOW_UNITS LPS\n"
                 " DEMAND_MULTIPLIER 2\n"
-                " Emitter Backflow NO\n"
+                " Backflow Allowed NO\n"
                 " Pressure BAR"
             ),
             valves=" V1\tR1\tJ1\t12\tPCV\t50\t0\tC1",

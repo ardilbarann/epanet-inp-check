@@ -264,10 +264,13 @@ def _resolve_options_map(raw_lines: list[str]) -> dict[str, Any]:
                 resolved["SPECIFIC GRAVITY"] = val_f if val_f is not None else tokens[2]
             else:
                 resolved[f"UNSET:{first_up}"] = tuple(tokens[1:])
+        elif first_up.startswith("BACKFLOW"):
+            if len(tokens) >= 3:
+                resolved["BACKFLOW ALLOWED"] = tokens[2].upper()
+            else:
+                resolved[f"UNSET:{first_up}"] = tuple(tokens[1:])
         elif opt_kw == _OPTION_EMITTER:
-            if len(tokens) >= 3 and tokens[1].upper().startswith("BACK"):
-                resolved["EMITTER BACKFLOW"] = tokens[2].upper()
-            elif len(tokens) >= 3:
+            if len(tokens) >= 3:
                 val_f = _try_float(tokens[2])
                 resolved["EMITTER EXPONENT"] = val_f if val_f is not None else tokens[2]
             else:

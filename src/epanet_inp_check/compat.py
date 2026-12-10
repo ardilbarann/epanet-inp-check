@@ -5,7 +5,7 @@ models intended for EPANET 2.2 fail cleanly before reaching the 2.2 solver:
 - ``[LEAKAGE]`` section (``E_COMPAT_23_FEATURE``)
 - ``PCV`` valve type and 8th-column valve curve in ``[VALVES]`` (``E_COMPAT_23_FEATURE``)
 - Trailing ``DISABLED`` keyword in ``[CONTROLS]`` / ``[RULES]`` (``E_COMPAT_23_FEATURE``)
-- ``EMITTER BACKFLOW`` option in ``[OPTIONS]`` (``E_COMPAT_23_FEATURE``)
+- ``BACKFLOW ALLOWED`` option in ``[OPTIONS]`` (``E_COMPAT_23_FEATURE``)
 - EPANET 2.3 pressure units (``PRESSURE BAR`` / ``PRESSURE FEET`` -> ``E_COMPAT_23_FEATURE``)
   and independent ``PRESSURE <unit>`` combinations that 2.2 ignores or coerces
   (``W_COMPAT_23_FEATURE``)
@@ -17,7 +17,7 @@ documented EPANET 2.3 specification):
 - Non-positive pipe roughness upgraded to error (``E_COMPAT_23_NONPOSITIVE_ROUGHNESS``)
 - Locale comma decimals such as ``1,5`` or ``,5`` in numeric columns
   (``E_COMPAT_23_COMMA_DECIMAL``)
-- Invalid ``EMITTER BACKFLOW`` values (must be ``YES`` or ``NO``)
+- Invalid ``BACKFLOW ALLOWED`` values (must be ``YES`` or ``NO``)
 - Self-loop links are emitted as ``E_SELF_LOOP`` by the validation engine when targeting 2.3.
 """
 
@@ -240,20 +240,14 @@ def _check_22_compat(parse_result: ParseResult) -> list[Finding]:
                 )
             )
 
-    # 4. EMITTER BACKFLOW and PRESSURE unit options in [OPTIONS]
+    # 4. BACKFLOW ALLOWED and PRESSURE unit options in [OPTIONS]
     units_established = net.options.flow_units_source is not FlowUnitsSource.UNRECOGNISED
     for line_no, raw_line in parse_result.section_lines.get("OPTIONS", ()):
         tokens = _strip_comment_tokens(raw_line)
         if len(tokens) < 2:
             continue
         opt_kw = keyword_of("option_keyword", tokens[0].upper())
-        # Guard against EPANET 2.2 `Emitter Back 0.5` where column 3 is a valid numeric
-        # exponent (2.2 ignores column 2 and reads column 3 as emitter exponent).
-        if (
-            opt_kw == _OPTION_EMITTER
-            and tokens[1].upper().startswith("BACK")
-            and (len(tokens) < 3 or not _is_finite_float(tokens[2]))
-        ):
+        if tokens[0].upper().startswith("BACKFLOW"):
             add(
                 Finding(
                     code="E_COMPAT_23_FEATURE",
@@ -261,15 +255,15 @@ def _check_22_compat(parse_result: ParseResult) -> list[Finding]:
                     line_no=line_no,
                     section="OPTIONS",
                     message_en=(
-                        "'EMITTER BACKFLOW' in [OPTIONS] is an EPANET 2.3 option that EPANET 2.2 "
-                        "does not support"
+                        "'BACKFLOW ALLOWED' in [OPTIONS] is an EPANET 2.3 option that EPANET 2.2 "
+                        "rejects (Error 200)"
                     ),
                     message_tr=(
-                        "[OPTIONS] bölümündeki 'EMITTER BACKFLOW' EPANET 2.3 seçeneğidir ve "
-                        "EPANET 2.2 tarafından desteklenmez"
+                        "[OPTIONS] bölümündeki 'BACKFLOW ALLOWED' EPANET 2.3 seçeneğidir ve "
+                        "EPANET 2.2 tarafından reddedilir (Error 200)"
                     ),
                     details={
-                        "feature": "emitter_backflow",
+                        "feature": "backflow_allowed",
                         "line_no": line_no,
                         "section": "OPTIONS",
                     },
@@ -443,35 +437,33 @@ def _check_23_compat(parse_result: ParseResult) -> list[Finding]:
                 )
             )
 
-    # 3. Validate EPANET 2.3 EMITTER BACKFLOW value (YES or NO)
+    # 3. Validate EPANET 2.3 BACKFLOW ALLOWED value (YES or NO)
     for line_no, raw_line in parse_result.section_lines.get("OPTIONS", ()):
         tokens = _strip_comment_tokens(raw_line)
-        if len(tokens) >= 2:
-            opt_kw = keyword_of("option_keyword", tokens[0].upper())
-            if opt_kw == _OPTION_EMITTER and tokens[1].upper().startswith("BACK"):
-                val = tokens[2].upper() if len(tokens) >= 3 else ""
-                if not (val.startswith("YES") or val.startswith("NO")):
-                    add(
-                        Finding(
-                            code="E_PARSE_ERROR",
-                            severity="error",
-                            line_no=line_no,
-                            section="OPTIONS",
-                            message_en=(
-                                f"[OPTIONS] EMITTER BACKFLOW expects YES or NO (got '{val or '<missing>'}')"
-                            ),
-                            message_tr=(
-                                f"[OPTIONS] EMITTER BACKFLOW seçeneği YES veya NO bekler "
-                                f"(bulunan: '{val or '<eksik>'}')"
-                            ),
-                            details={
-                                "feature": "emitter_backflow",
-                                "value": val,
-                                "line_no": line_no,
-                                "section": "OPTIONS",
-                            },
-                        )
+        if len(tokens) >= 2 and tokens[0].upper().startswith("BACKFLOW"):
+            val = tokens[2].upper() if len(tokens) >= 3 else ""
+            if not (val.startswith("YES") or val.startswith("NO")):
+                add(
+                    Finding(
+                        code="E_PARSE_ERROR",
+                        severity="error",
+                        line_no=line_no,
+                        section="OPTIONS",
+                        message_en=(
+                            f"[OPTIONS] BACKFLOW ALLOWED expects YES or NO (got '{val or '<missing>'}')"
+                        ),
+                        message_tr=(
+                            f"[OPTIONS] BACKFLOW ALLOWED seçeneği YES veya NO bekler "
+                            f"(bulunan: '{val or '<eksik>'}')"
+                        ),
+                        details={
+                            "feature": "backflow_allowed",
+                            "value": val,
+                            "line_no": line_no,
+                            "section": "OPTIONS",
+                        },
                     )
+                )
 
     # 4. Locale comma decimals (e.g. 1,5 or ,5) in numeric columns across sections
     def report_comma(line_no: int, section: str, token: str, column: int) -> None:

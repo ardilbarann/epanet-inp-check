@@ -297,7 +297,7 @@ def test_pressure_option_semantics_matches_engine() -> None:
             "DISABLED",
             build_minimal_inp(extra_sections="[CONTROLS]\n LINK P1 CLOSED AT TIME 1 DISABLED"),
         ),
-        ("EMITTER BACKFLOW YES", build_minimal_inp(extra_options=" Emitter Backflow YES")),
+        ("BACKFLOW ALLOWED YES", build_minimal_inp(extra_options=" Backflow Allowed YES")),
         ("PRESSURE BAR", build_minimal_inp(extra_options=" Pressure BAR")),
         ("PRESSURE FEET", build_minimal_inp(extra_options=" Pressure FEET")),
     ],

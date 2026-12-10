@@ -9,7 +9,7 @@ from tests.conftest import build_minimal_inp
 def test_target_22_flags_epanet_23_features() -> None:
     inp = build_minimal_inp(
         units="GPM",
-        extra_options=" Emitter Backflow NO\n Pressure BAR",
+        extra_options=" Backflow Allowed NO\n Pressure BAR",
         valves=" V1\tR1\tJ1\t12\tPCV\t50\t0\tC1",
         extra_sections=(
             "[CURVES]\n C1\t0\t1\n\n"
@@ -25,7 +25,7 @@ def test_target_22_flags_epanet_23_features() -> None:
     assert "leakage_section" in features
     assert "pcv_valve" in features
     assert "disabled_control" in features
-    assert "emitter_backflow" in features
+    assert "backflow_allowed" in features
     assert "pressure_unit_23" in features
     for f in compat_errors:
         assert f.line_no is not None
@@ -56,7 +56,7 @@ def test_target_22_flags_8th_column_valve_curve_and_independent_pressure() -> No
 def test_target_23_accepts_valid_23_features_cleanly() -> None:
     inp = build_minimal_inp(
         units="LPS",
-        extra_options=" Emitter Backflow NO\n Pressure BAR",
+        extra_options=" Backflow Allowed NO\n Pressure BAR",
         valves=" V1\tR1\tJ1\t150\tPCV\t50\t0\tC1",
         extra_sections=(
             "[CURVES]\n C1\t0\t1\n\n"

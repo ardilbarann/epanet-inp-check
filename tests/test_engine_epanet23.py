@@ -158,8 +158,8 @@ def test_epanet_23_version_at_least_20300() -> None:
             "E_COMPAT_23_FEATURE",
         ),
         (
-            "EMITTER BACKFLOW NO",
-            build_minimal_inp(units="LPS", extra_options=" Emitter Backflow NO"),
+            "BACKFLOW ALLOWED NO",
+            build_minimal_inp(units="LPS", extra_options=" Backflow Allowed NO"),
             "E_COMPAT_23_FEATURE",
         ),
         (

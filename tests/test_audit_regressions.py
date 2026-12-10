@@ -164,8 +164,8 @@ def test_m6_compat_false_positive_guards_and_quoted_bypass_prevention() -> None:
     assert "pcv_valve" in feats
     assert "disabled_control" in feats
 
-    # Invalid EMITTER BACKFLOW value under target 2.3 must error!
-    inp_bad_bf = build_minimal_inp(extra_options=" Emitter Backflow MAYBE")
+    # Invalid BACKFLOW ALLOWED value under target 2.3 must error!
+    inp_bad_bf = build_minimal_inp(extra_options=" Backflow Allowed MAYBE")
     rep_bf = check_text(inp_bad_bf, target="2.3")
     assert any(f.code == "E_PARSE_ERROR" and f.section == "OPTIONS" for f in rep_bf.findings)
 

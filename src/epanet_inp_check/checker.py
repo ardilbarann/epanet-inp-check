@@ -283,12 +283,10 @@ def _run_checks(
         and f.details.get("feature") == "pressure_unit_23"
         and f.line_no is not None
     }
-    emitter_backflow_compat_lines = {
-        f.line_no
-        for f in compat_findings
-        if f.code == "E_COMPAT_23_FEATURE"
-        and f.details.get("feature") == "emitter_backflow"
-        and f.line_no is not None
+    backflow_option_lines = {
+        line_no
+        for line_no, raw_line in parse_result.section_lines.get("OPTIONS", ())
+        if raw_line.split(";", 1)[0].strip().upper().startswith("BACKFLOW")
     }
     comma_decimal_lines = {
         f.line_no
@@ -331,7 +329,7 @@ def _run_checks(
 
     # 2. Dialect & unread [OPTIONS]/[TIMES]/[REPORT] line readings
     for located in parse_result.line_readings:
-        if located.line_no in emitter_backflow_compat_lines:
+        if located.line_no in backflow_option_lines:
             continue
         msg_en, msg_tr = line_messages(located.reading)
         severity: Literal["error", "warning"] = (
@@ -365,7 +363,7 @@ def _run_checks(
             if tok.startswith("BAR") or tok.startswith("FEET"):
                 continue
         if finding.code == "E_UNWRITABLE_TEXT":
-            if finding.line_no in emitter_backflow_compat_lines:
+            if finding.line_no in backflow_option_lines:
                 continue
             if (
                 finding.line_no in comma_decimal_lines
