@@ -5,6 +5,7 @@ abstract: "Standalone, pure-Python static linter, EPANET 2.2/2.3 compatibility c
 type: software
 version: "0.1.0"
 date-released: "2026-12-09"
+doi: "10.5281/zenodo.25108697"
 license: MIT
 repository-code: "https://github.com/ardilbarann/epanet-inp-check"
 url: "https://github.com/ardilbarann/epanet-inp-check"

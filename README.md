@@ -1,5 +1,11 @@
 # epanet-inp-check
 
+[![CI](https://github.com/ardilbarann/epanet-inp-check/actions/workflows/ci.yml/badge.svg)](https://github.com/ardilbarann/epanet-inp-check/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/epanet-inp-check.svg)](https://pypi.org/project/epanet-inp-check/)
+[![Python versions](https://img.shields.io/pypi/pyversions/epanet-inp-check.svg)](https://pypi.org/project/epanet-inp-check/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/ardilbarann/epanet-inp-check/blob/main/LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25108697.svg)](https://doi.org/10.5281/zenodo.25108697)
+
 **Standalone, pure-Python static linter, EPANET 2.2 / 2.3 compatibility checker, and semantic `.inp` diff tool.**
 
 - Zero C/native dependencies at runtime (single dependency: `pydantic>=2.0`, Python 3.12+).
@@ -136,7 +142,7 @@ jobs:
 
 ## Citation
 
-If you use `epanet-inp-check` in research, teaching, or engineering workflows, please cite it using [CITATION.cff](CITATION.cff) (or GitHub's "Cite this repository" panel).
+If you use `epanet-inp-check` in research, teaching, or engineering workflows, please cite it via Zenodo DOI [10.5281/zenodo.25108697](https://doi.org/10.5281/zenodo.25108697) or [CITATION.cff](CITATION.cff) (GitHub's "Cite this repository" panel).
 
 ---
 
